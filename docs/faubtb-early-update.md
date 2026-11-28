@@ -11,6 +11,7 @@
 | R | 关 | 关 | 关 | 使用原始 `wpc_dev` |
 | B | 关 | 关 | 关 | 使用本分支和原有板级 Config |
 | J | 开 | 关 | 关 | `new boom.common.WithFAuBTBEarlyUpdate(jal = true, brTarget = false, brDir = false)` |
+| T | 关 | 开 | 关 | `new boom.common.WithFAuBTBEarlyT` |
 | JT | 开 | 开 | 关 | `new boom.common.WithFAuBTBEarlyUpdate(jal = true, brTarget = true, brDir = false)` |
 | JTD | 开 | 开 | 开 | `new boom.common.WithFAuBTBEarlyJTD` |
 

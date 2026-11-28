@@ -34,6 +34,8 @@ class WithFAuBTBEarlyUpdate(jal: Boolean, brTarget: Boolean, brDir: Boolean) ext
   }
 })
 
+class WithFAuBTBEarlyT extends WithFAuBTBEarlyUpdate(jal = false, brTarget = true, brDir = false)
+
 class WithFAuBTBEarlyJTD extends WithFAuBTBEarlyUpdate(jal = true, brTarget = true, brDir = true)
 
 class WithBoomCommitLogPrintf extends Config((site, here, up) => {

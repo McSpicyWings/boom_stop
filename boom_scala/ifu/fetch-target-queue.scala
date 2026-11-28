@@ -61,6 +61,7 @@ class FTQBundle(implicit p: Parameters) extends BoomBundle
   val cfi_npc_plus4 = Bool()
   // What was the top of the RAS that this bundle saw?
   val ras_top = UInt(vaddrBitsExtended.W)
+  val ras_top_known = if (enableFAuBTBEarlyJALR) Some(Bool()) else None
   val ras_idx = UInt(log2Ceil(nRasEntries).W)
 
   // Which bank did this start from?
@@ -128,6 +129,7 @@ class FetchTargetQueue(implicit p: Parameters) extends BoomModule
     val ras_update = Output(Bool())
     val ras_update_idx = Output(UInt(log2Ceil(nRasEntries).W))
     val ras_update_pc  = Output(UInt(vaddrBitsExtended.W))
+    val ras_update_known = if (enableFAuBTBEarlyJALR) Some(Output(Bool())) else None
 
   })
   val bpd_ptr    = RegInit(0.U(idx_sz.W))
@@ -171,6 +173,7 @@ class FetchTargetQueue(implicit p: Parameters) extends BoomModule
     new_entry.cfi_is_ret    := io.enq.bits.cfi_is_ret
     new_entry.cfi_npc_plus4 := io.enq.bits.cfi_npc_plus4
     new_entry.ras_top       := io.enq.bits.ras_top
+    new_entry.ras_top_known.foreach(_ := io.enq.bits.ras_top_known.get)
     new_entry.ras_idx       := io.enq.bits.ghist.ras_idx
     new_entry.br_mask       := io.enq.bits.br_mask & io.enq.bits.mask
     new_entry.start_bank    := bank(io.enq.bits.pc)
@@ -219,9 +222,11 @@ class FetchTargetQueue(implicit p: Parameters) extends BoomModule
   val ras_update = WireInit(false.B)
   val ras_update_pc = WireInit(0.U(vaddrBitsExtended.W))
   val ras_update_idx = WireInit(0.U(log2Ceil(nRasEntries).W))
+  val ras_update_known = if (enableFAuBTBEarlyJALR) Some(WireInit(false.B)) else None
   io.ras_update     := RegNext(ras_update)
   io.ras_update_pc  := RegNext(ras_update_pc)
   io.ras_update_idx := RegNext(ras_update_idx)
+  io.ras_update_known.foreach(_ := RegNext(ras_update_known.get, false.B))
 
   val bpd_update_mispredict = RegInit(false.B)
   val bpd_update_repair = RegInit(false.B)
@@ -329,6 +334,7 @@ class FetchTargetQueue(implicit p: Parameters) extends BoomModule
     ras_update     := true.B
     ras_update_pc  := redirect_entry.ras_top
     ras_update_idx := redirect_entry.ras_idx
+    ras_update_known.foreach(_ := redirect_entry.ras_top_known.get)
 
   } .elsewhen (RegNext(io.redirect.valid)) {
     prev_entry := RegNext(redirect_new_entry)

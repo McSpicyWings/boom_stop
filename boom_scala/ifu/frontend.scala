@@ -223,6 +223,7 @@ class FetchBundle(implicit p: Parameters) extends BoomBundle
   val cfi_npc_plus4 = Bool()
 
   val ras_top       = UInt(vaddrBitsExtended.W)
+  val ras_top_known = if (enableFAuBTBEarlyJALR) Some(Bool()) else None
 
   val ftq_idx       = UInt(log2Ceil(ftqSz).W)
   val mask          = UInt(fetchWidth.W) // mark which words are valid instructions
@@ -829,6 +830,7 @@ class BoomFrontendModule(outer: BoomFrontend) extends LazyModuleImp(outer)
   f3_fetch_bundle.cfi_idx.bits  := PriorityEncoder(f3_redirects)
 
   f3_fetch_bundle.ras_top := ras.io.read_addr
+  f3_fetch_bundle.ras_top_known.foreach(_ := ras.io.read_valid.get)
   // Redirect earlier stages only if the later stage
   // can consume this packet
 
@@ -868,6 +870,7 @@ class BoomFrontendModule(outer: BoomFrontend) extends LazyModuleImp(outer)
 
 
   ras.io.write_valid := false.B
+  ras.io.write_known.foreach(_ := true.B)
   ras.io.write_addr  := f3_aligned_pc + (f3_fetch_bundle.cfi_idx.bits << 1) + Mux(
     f3_fetch_bundle.cfi_npc_plus4, 4.U, 2.U)
   ras.io.write_idx   := WrapInc(f3_fetch_bundle.ghist.ras_idx, nRasEntries)
@@ -914,6 +917,13 @@ class BoomFrontendModule(outer: BoomFrontend) extends LazyModuleImp(outer)
   f4_btb_corrections.io.enq.bits.ghist                := f3_fetch_bundle.ghist
   f4_btb_corrections.io.enq.bits.lhist                := f3_fetch_bundle.lhist
   f4_btb_corrections.io.enq.bits.meta                 := f3_fetch_bundle.bpd_meta
+  if (enableFAuBTBEarlyF2 || faubtbEarlyBufferEntries > 0) {
+    // A repair carries slot bits for both banks, with no resolved CFI to cut the mask short.
+    f4_btb_corrections.io.enq.bits.cfi_idx.valid := false.B
+    f4_btb_corrections.io.enq.bits.cfi_idx.bits := 0.U
+    f4_btb_corrections.io.enq.bits.cfi_is_br := false.B
+    f4_btb_corrections.io.enq.bits.br_mask := 0.U
+  }
 
 
   // -------------------------------------------------------
@@ -1036,6 +1046,7 @@ class BoomFrontendModule(outer: BoomFrontend) extends LazyModuleImp(outer)
     ras.io.write_valid := true.B
     ras.io.write_idx   := ftq.io.ras_update_idx
     ras.io.write_addr  := ftq.io.ras_update_pc
+    ras.io.write_known.foreach(_ := ftq.io.ras_update_known.get)
   }
 
 

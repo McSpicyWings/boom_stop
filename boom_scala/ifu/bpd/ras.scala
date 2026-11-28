@@ -31,6 +31,7 @@ class BoomRAS(implicit p: Parameters) extends BoomModule()(p)
     val read_valid = if (enableFAuBTBEarlyJALR) Some(Output(Bool())) else None
 
     val write_valid = Input(Bool())
+    val write_known = if (enableFAuBTBEarlyJALR) Some(Input(Bool())) else None
     val write_idx   = Input(UInt(log2Ceil(nRasEntries).W))
     val write_addr  = Input(UInt(vaddrBitsExtended.W))
   })
@@ -47,8 +48,9 @@ class BoomRAS(implicit p: Parameters) extends BoomModule()(p)
 
   io.read_valid.foreach { valid =>
     val written = RegInit(VecInit(Seq.fill(nRasEntries)(false.B)))
-    valid := RegNext(bypass || written(io.read_idx), false.B)
-    when (io.write_valid) { written(io.write_idx) := true.B }
+    val known = io.write_known.get
+    valid := RegNext(Mux(bypass, known, written(io.read_idx)), false.B)
+    when (io.write_valid) { written(io.write_idx) := known }
   }
 
 }

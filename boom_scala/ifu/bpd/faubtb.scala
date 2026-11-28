@@ -155,11 +155,13 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
   val doCommit = s1_update.valid && commit.is_commit_update && commitMask.orR
 
   val killEarly = io.faubtb_early_kill
+  val f2Fill = io.faubtb_f2_update.map(_.valid).getOrElse(false.B)
+  val f3Fill = enableFAuBTBEarlyF3.B && io.faubtb_early_update.valid && !f2Fill
   val earlyF0 = io.faubtb_f2_update.map(f2 => Mux(f2.valid, f2, io.faubtb_early_update))
     .getOrElse(io.faubtb_early_update)
-  val earlyIsF3 = RegNext(!io.faubtb_f2_update.map(_.valid).getOrElse(false.B), false.B)
+  val earlyIsF3 = RegNext(f3Fill, false.B)
   val earlyS1 = RegNext(earlyF0.bits)
-  val earlyS1Valid = RegNext(earlyF0.valid && !killEarly, false.B)
+  val earlyS1Valid = RegNext((f2Fill || f3Fill) && !killEarly, false.B)
 
   val minOffset = (-(BigInt(1) << (offsetSz - 1))).S
   val maxOffset = ((BigInt(1) << (offsetSz - 1)) - 1).S

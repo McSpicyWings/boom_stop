@@ -163,6 +163,11 @@ class FAuBTBEarlyBankUpdate(implicit p: Parameters) extends BoomBundle()(p)
   val targets = Vec(bankWidth, UInt(vaddrBitsExtended.W))
 }
 
+class FAuBTBDirectTarget(implicit p: Parameters) extends BoomBundle()(p) {
+  val target = UInt(vaddrBitsExtended.W)
+  val is_br = Bool()
+}
+
 class BranchPredictionRequest(implicit p: Parameters) extends BoomBundle()(p)
 {
   val pc    = UInt(vaddrBitsExtended.W)
@@ -205,6 +210,8 @@ abstract class BranchPredictorBank(implicit p: Parameters) extends BoomModule()(
     val update = Input(Valid(new BranchPredictionBankUpdate))
     val faubtb_early_update = Input(Valid(new FAuBTBEarlyBankUpdate))
     val faubtb_early_kill = Input(Bool())
+    val faubtb_f2_update = if (enableFAuBTBEarlyF2) Some(Input(Valid(new FAuBTBEarlyBankUpdate))) else None
+    val f2_direct_targets = if (enableFAuBTBEarlyF2) Some(Output(Vec(bankWidth, Valid(new FAuBTBDirectTarget)))) else None
 
     val perf = Output(new BpdPerfBundle)
   })
@@ -212,6 +219,7 @@ abstract class BranchPredictorBank(implicit p: Parameters) extends BoomModule()(
 
   io.f3_meta := 0.U
   io.perf := 0.U.asTypeOf(new BpdPerfBundle)
+  io.f2_direct_targets.foreach(targets => targets := 0.U.asTypeOf(targets))
 
   val s0_idx       = fetchIdx(io.f0_pc)
   val s1_idx       = RegNext(s0_idx)
@@ -265,6 +273,8 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
     val update = Input(Valid(new BranchPredictionUpdate))
     val faubtb_early_update = Input(Valid(new FAuBTBEarlyUpdate))
     val faubtb_early_kill = Input(Bool())
+    val faubtb_f2_update = if (enableFAuBTBEarlyF2) Some(Input(Valid(new FAuBTBEarlyUpdate))) else None
+    val f2_direct_targets = if (enableFAuBTBEarlyF2) Some(Output(Vec(fetchWidth, Valid(new FAuBTBDirectTarget)))) else None
 
     val perf = Output(new BpdPerfBundle)
   })
@@ -283,10 +293,9 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
   bpdStr.append(BoomCoreStringPrefix(f"Total bpd size: ${total_memsize / 1024} KB\n"))
   override def toString: String = bpdStr.toString
 
-  val early = io.faubtb_early_update.bits
-  val firstBankPC = bankAlign(early.pc)
-  for ((predictor, i) <- banked_predictors.zipWithIndex) {
-    val update = predictor.io.faubtb_early_update
+  def routeEarly(source: Valid[FAuBTBEarlyUpdate], update: Valid[FAuBTBEarlyBankUpdate], i: Int): Unit = {
+    val early = source.bits
+    val firstBankPC = bankAlign(early.pc)
     val second = bank(early.pc) =/= i.U
     def bankSlice(mask: UInt): UInt = {
       val first = mask(bankWidth - 1, 0)
@@ -301,8 +310,29 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
         else Mux(second, early.targets(bankWidth + slot), early.targets(slot)))
     }
     val bankPresent = if (nBanks == 1) true.B else !second || !mayNotBeDualBanked(early.pc)
-    update.valid := io.faubtb_early_update.valid && bankPresent && update.bits.slot_mask.orR
+    update.valid := source.valid && bankPresent && update.bits.slot_mask.orR
+  }
+
+  for ((predictor, i) <- banked_predictors.zipWithIndex) {
+    routeEarly(io.faubtb_early_update, predictor.io.faubtb_early_update, i)
+    for (source <- io.faubtb_f2_update; update <- predictor.io.faubtb_f2_update) {
+      routeEarly(source, update, i)
+    }
     predictor.io.faubtb_early_kill := io.faubtb_early_kill
+  }
+
+  io.f2_direct_targets.foreach { targets =>
+    if (nBanks == 1) {
+      targets := banked_predictors.head.io.f2_direct_targets.get
+    } else {
+      val first = bank(io.resp.f2.pc)
+      val bank0 = banked_predictors(0).io.f2_direct_targets.get
+      val bank1 = banked_predictors(1).io.f2_direct_targets.get
+      for (i <- 0 until bankWidth) {
+        targets(i) := Mux(first === 0.U, bank0(i), bank1(i))
+        targets(i + bankWidth) := Mux(first === 0.U, bank1(i), bank0(i))
+      }
+    }
   }
 
   val banked_lhist_providers = Seq.fill(nBanks) { Module(if (localHistoryNSets > 0) new LocalBranchPredictorBank else new NullLocalBranchPredictorBank) }

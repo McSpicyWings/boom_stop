@@ -113,8 +113,11 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
   val doCommit = s1_update.valid && commit.is_commit_update && commitMask.orR
 
   val killEarly = io.faubtb_early_kill
-  val earlyS1 = RegNext(io.faubtb_early_update.bits)
-  val earlyS1Valid = RegNext(io.faubtb_early_update.valid && !killEarly, false.B)
+  val earlyF0 = io.faubtb_f2_update.map(f2 => Mux(f2.valid, f2, io.faubtb_early_update))
+    .getOrElse(io.faubtb_early_update)
+  val earlyIsF3 = RegNext(!io.faubtb_f2_update.map(_.valid).getOrElse(false.B), false.B)
+  val earlyS1 = RegNext(earlyF0.bits)
+  val earlyS1Valid = RegNext(earlyF0.valid && !killEarly, false.B)
   val canWriteEarly = enableFAuBTBEarlyUpdate.B && earlyS1Valid && !killEarly && !doCommit
   val updatePC = Mux(doCommit, commit.pc, earlyS1.pc)
   val updateTag = fetchIdx(updatePC)(tagSz - 1, 0)
@@ -147,7 +150,7 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
     val slotPC = updatePC + (slot << 1).U
     val delta = target.zext - slotPC.zext
     val targetFits = !target(0) && delta >= minOffset && delta <= maxOffset
-    val dirEnabled = enableFAuBTBEarlyBRDir.B && isBr
+    val dirEnabled = earlyIsF3 && enableFAuBTBEarlyBRDir.B && isBr
 
     earlyMask(slot) := earlyS1.slot_mask(slot) && targetFits &&
       (!same || !entry.target_valid || data.offset =/= delta ||
@@ -178,8 +181,10 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
           entry.ctr := 1.U
           entry.ctr_valid := false.B
         }
-        entry.f3_dir_valid := dirEnabled
-        entry.f3_taken := earlyS1.taken_mask(slot)
+        when (earlyIsF3 || !same) {
+          entry.f3_dir_valid := dirEnabled
+          entry.f3_taken := earlyS1.taken_mask(slot)
+        }
       }
     }
   }

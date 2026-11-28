@@ -23,18 +23,28 @@ import boom.lsu._
 // BOOM Config Fragments
 // ---------------------
 
-class WithFAuBTBEarlyUpdate(jal: Boolean, brTarget: Boolean, brDir: Boolean) extends Config((site, here, up) => {
+class WithFAuBTBEarlyUpdate(
+  jal: Boolean = false,
+  brTarget: Boolean = false,
+  brDir: Boolean = false,
+  f2: Boolean = false,
+  jalr: Boolean = false
+) extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
     case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(
       enableFAuBTBEarlyJAL = jal,
       enableFAuBTBEarlyBRTarget = brTarget,
-      enableFAuBTBEarlyBRDir = brDir
+      enableFAuBTBEarlyBRDir = brDir,
+      enableFAuBTBEarlyF2 = f2,
+      enableFAuBTBEarlyJALR = jalr
     )))
     case other => other
   }
 })
 
 class WithFAuBTBEarlyT extends WithFAuBTBEarlyUpdate(jal = false, brTarget = true, brDir = false)
+
+class WithFAuBTBEarlyF2 extends WithFAuBTBEarlyUpdate(f2 = true)
 
 class WithFAuBTBEarlyJTD extends WithFAuBTBEarlyUpdate(jal = true, brTarget = true, brDir = true)
 

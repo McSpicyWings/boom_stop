@@ -36,14 +36,29 @@ class BTBBranchPredictorBank(params: BoomBTBParams = BoomBTBParams())(implicit p
   class BTBEntry extends Bundle {
     val offset   = SInt(offsetSz.W)
     val extended = Bool()
+    // Metadata-only writes for NT branches do not train the target.
+    val direct = if (enableFAuBTBEarlyF2) Some(Valid(new Bundle {
+      val tag = UInt(tagSz.W)
+      val is_br = Bool()
+    })) else None
   }
-  val btbEntrySz = offsetSz + 1
+  val btbEntrySz = (new BTBEntry).getWidth
+
+  class ExtendedBTBEntry extends Bundle {
+    val target = UInt(vaddrBitsExtended.W)
+    val owner = if (enableFAuBTBEarlyF2) Some(new Bundle {
+      val idx = UInt(s0_idx.getWidth.W)
+      val slot = UInt(log2Ceil(bankWidth).W)
+      val way = UInt(log2Ceil(nWays).W)
+    }) else None
+  }
 
   class BTBMeta extends Bundle {
     val is_br = Bool()
     val tag   = UInt(tagSz.W)
+    val valid_for_fill = if (enableFAuBTBEarlyF2) Some(Bool()) else None
   }
-  val btbMetaSz = tagSz + 1
+  val btbMetaSz = (new BTBMeta).getWidth
 
   class BTBPredictMeta extends Bundle {
     val write_way = UInt(log2Ceil(nWays).W)
@@ -64,11 +79,11 @@ class BTBBranchPredictorBank(params: BoomBTBParams = BoomBTBParams())(implicit p
 
   val meta     = Seq.fill(nWays) { SyncReadMem(nSets, Vec(bankWidth, UInt(btbMetaSz.W))) }
   val btb      = Seq.fill(nWays) { SyncReadMem(nSets, Vec(bankWidth, UInt(btbEntrySz.W))) }
-  val ebtb     = SyncReadMem(extendedNSets, UInt(vaddrBitsExtended.W))
+  val ebtb     = SyncReadMem(extendedNSets, new ExtendedBTBEntry)
 
   val mems = (((0 until nWays) map ({w:Int => Seq(
     (f"btb_meta_way$w", nSets, bankWidth * btbMetaSz),
-    (f"btb_data_way$w", nSets, bankWidth * btbEntrySz))})).flatten ++ Seq(("ebtb", extendedNSets, vaddrBitsExtended)))
+    (f"btb_data_way$w", nSets, bankWidth * btbEntrySz))})).flatten ++ Seq(("ebtb", extendedNSets, (new ExtendedBTBEntry).getWidth)))
 
   val s1_req_rbtb  = VecInit(btb.map { b => VecInit(b.read(s0_idx , s0_valid).map(_.asTypeOf(new BTBEntry))) })
   val s1_req_rmeta = VecInit(meta.map { m => VecInit(m.read(s0_idx, s0_valid).map(_.asTypeOf(new BTBMeta))) })
@@ -93,10 +108,21 @@ class BTBBranchPredictorBank(params: BoomBTBParams = BoomBTBParams())(implicit p
     s1_resp(w).valid := !doing_reset && s1_valid && s1_hits(w)
     s1_resp(w).bits  := Mux(
       entry_btb.extended,
-      s1_req_rebtb,
+      s1_req_rebtb.target,
       (s1_pc.asSInt + (w << 1).S + entry_btb.offset).asUInt)
     s1_is_br(w)  := !doing_reset && s1_resp(w).valid &&  entry_meta.is_br
     s1_is_jal(w) := !doing_reset && s1_resp(w).valid && !entry_meta.is_br
+
+    io.f2_direct_targets.foreach { targets =>
+      val direct = entry_btb.direct.get
+      val owner = s1_req_rebtb.owner.get
+      val extendedHit = owner.idx === s1_idx && owner.slot === w.U && owner.way === s1_hit_ways(w)
+      targets(w).valid := RegNext(s1_resp(w).valid && s1_mask(w) && entry_meta.valid_for_fill.get && direct.valid &&
+        direct.bits.tag === s1_req_tag(tagSz - 1, 0) && direct.bits.is_br === entry_meta.is_br &&
+        (!entry_btb.extended || extendedHit), false.B)
+      targets(w).bits.target := RegNext(s1_resp(w).bits)
+      targets(w).bits.is_br := RegNext(entry_meta.is_br)
+    }
 
 
     io.resp.f2(w) := io.resp_in(0).f2(w)
@@ -148,6 +174,12 @@ class BTBBranchPredictorBank(params: BoomBTBParams = BoomBTBParams())(implicit p
   val s1_update_wbtb_data  = Wire(new BTBEntry)
   s1_update_wbtb_data.extended := offset_is_extended
   s1_update_wbtb_data.offset   := new_offset_value
+  s1_update_wbtb_data.direct.foreach { direct =>
+    val isBr = s1_update.bits.br_mask(s1_update_cfi_idx)
+    direct.valid := isBr || (s1_update.bits.cfi_is_jal && !s1_update.bits.cfi_is_jalr)
+    direct.bits.tag := s1_update_idx >> log2Ceil(nSets)
+    direct.bits.is_br := isBr
+  }
   val s1_update_wbtb_mask = (UIntToOH(s1_update_cfi_idx) &
     Fill(bankWidth, s1_update.bits.cfi_idx.valid && s1_update.valid && s1_update.bits.cfi_taken && s1_update.bits.is_commit_update))
 
@@ -161,6 +193,7 @@ class BTBBranchPredictorBank(params: BoomBTBParams = BoomBTBParams())(implicit p
   for (w <- 0 until bankWidth) {
     s1_update_wmeta_data(w).tag     := Mux(s1_update.bits.btb_mispredicts(w), 0.U, s1_update_idx >> log2Ceil(nSets))
     s1_update_wmeta_data(w).is_br   := s1_update.bits.br_mask(w)
+    s1_update_wmeta_data(w).valid_for_fill.foreach(_ := !s1_update.bits.btb_mispredicts(w))
   }
 
   for (w <- 0 until nWays) {
@@ -192,7 +225,14 @@ class BTBBranchPredictorBank(params: BoomBTBParams = BoomBTBParams())(implicit p
     }
   }
   when (s1_update_wbtb_mask =/= 0.U && offset_is_extended) {
-    ebtb.write(s1_update_idx, s1_update.bits.target)
+    val extended = Wire(new ExtendedBTBEntry)
+    extended.target := s1_update.bits.target
+    extended.owner.foreach { owner =>
+      owner.idx := s1_update_idx
+      owner.slot := s1_update_cfi_idx
+      owner.way := s1_update_meta.write_way
+    }
+    ebtb.write(s1_update_idx, extended)
   }
 
 }

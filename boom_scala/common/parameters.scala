@@ -61,6 +61,8 @@ case class BoomCoreParams(
   enableFAuBTBEarlyJAL: Boolean = false,
   enableFAuBTBEarlyBRTarget: Boolean = false,
   enableFAuBTBEarlyBRDir: Boolean = false,
+  enableFAuBTBEarlyF2: Boolean = false,
+  enableFAuBTBEarlyJALR: Boolean = false,
   branchPredictor: Function2[BranchPredictionBankResponse, Parameters, Tuple2[Seq[BranchPredictorBank], BranchPredictionBankResponse]] = ((resp_in: BranchPredictionBankResponse, p: Parameters) => (Nil, resp_in)),
   globalHistoryLength: Int = 64,
   localHistoryLength: Int = 32,
@@ -231,7 +233,10 @@ trait HasBoomCoreParameters extends freechips.rocketchip.tile.HasCoreParameters
   val enableFAuBTBEarlyJAL = boomParams.enableFAuBTBEarlyJAL
   val enableFAuBTBEarlyBRTarget = boomParams.enableFAuBTBEarlyBRTarget
   val enableFAuBTBEarlyBRDir = boomParams.enableFAuBTBEarlyBRDir
-  val enableFAuBTBEarlyUpdate = enableFAuBTBEarlyJAL || enableFAuBTBEarlyBRTarget
+  val enableFAuBTBEarlyF2 = boomParams.enableFAuBTBEarlyF2
+  val enableFAuBTBEarlyJALR = boomParams.enableFAuBTBEarlyJALR
+  val enableFAuBTBEarlyF3 = enableFAuBTBEarlyJAL || enableFAuBTBEarlyBRTarget || enableFAuBTBEarlyJALR
+  val enableFAuBTBEarlyUpdate = enableFAuBTBEarlyF2 || enableFAuBTBEarlyF3
   val globalHistoryLength = boomParams.globalHistoryLength
   val localHistoryLength = boomParams.localHistoryLength
   val localHistoryNSets = boomParams.localHistoryNSets

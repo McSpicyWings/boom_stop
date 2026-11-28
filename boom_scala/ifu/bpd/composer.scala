@@ -21,14 +21,21 @@ class ComposedBranchPredictorBank(implicit p: Parameters) extends BranchPredicto
     require(components.count(_.isInstanceOf[FAMicroBTBBranchPredictorBank]) == 1,
       "FAuBTB early update requires one FAuBTB per predictor bank")
   }
+  if (enableFAuBTBEarlyF2) {
+    val btbs = components.collect { case btb: BTBBranchPredictorBank => btb }
+    require(btbs.size == 1, "FAuBTB F2 early update requires one main BTB per predictor bank")
+    io.f2_direct_targets.get := btbs.head.io.f2_direct_targets.get
+  }
   for (component <- components) {
     component match {
       case faubtb: FAMicroBTBBranchPredictorBank =>
         faubtb.io.faubtb_early_update := io.faubtb_early_update
         faubtb.io.faubtb_early_kill := io.faubtb_early_kill
+        faubtb.io.faubtb_f2_update.foreach(_ := io.faubtb_f2_update.get)
       case _ =>
         component.io.faubtb_early_update := 0.U.asTypeOf(component.io.faubtb_early_update)
         component.io.faubtb_early_kill := false.B
+        component.io.faubtb_f2_update.foreach(update => update := 0.U.asTypeOf(update))
     }
   }
 

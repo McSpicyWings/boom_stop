@@ -28,7 +28,8 @@ class WithFAuBTBEarlyUpdate(
   brTarget: Boolean = false,
   brDir: Boolean = false,
   f2: Boolean = false,
-  jalr: Boolean = false
+  jalr: Boolean = false,
+  bufferEntries: Int = 0
 ) extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
     case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(
@@ -36,7 +37,8 @@ class WithFAuBTBEarlyUpdate(
       enableFAuBTBEarlyBRTarget = brTarget,
       enableFAuBTBEarlyBRDir = brDir,
       enableFAuBTBEarlyF2 = f2,
-      enableFAuBTBEarlyJALR = jalr
+      enableFAuBTBEarlyJALR = jalr,
+      faubtbEarlyBufferEntries = bufferEntries
     )))
     case other => other
   }

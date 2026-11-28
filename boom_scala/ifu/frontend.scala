@@ -559,22 +559,31 @@ class BoomFrontendModule(outer: BoomFrontend) extends LazyModuleImp(outer)
   f3.io.enq.bits.fsrc := s2_fsrc
   f3.io.enq.bits.tsrc := s2_tsrc
 
-  if (enableFAuBTBEarlyF2) {
-    val early = bpd.io.faubtb_f2_update.get
-    val direct = bpd.io.f2_direct_targets.get
-    val f1HasTarget = RegNext(VecInit(s1_bpd_resp.preds.map(_.predicted_pc.valid)).asUInt)
-    val slots = VecInit((0 until fetchWidth).map { i =>
-      f2_mask(i) && (!f2_do_redirect || i.U <= f2_redirect_idx) && !f1HasTarget(i) && direct(i).valid
+  if (enableFAuBTBEarlyF2 || faubtbEarlyBufferEntries > 0) {
+    val packetAccepted = useBPD.B && f3.io.enq.fire() && !f3_clear && !s2_is_replay &&
+      !s2_tlb_miss && !s2_xcpt
+    val f2Active = VecInit((0 until fetchWidth).map { i =>
+      f2_mask(i) && (!f2_do_redirect || i.U <= f2_redirect_idx)
     }).asUInt
-    early.valid := useBPD.B && f3.io.enq.fire() && !f3_clear && !s2_is_replay &&
-      !s2_tlb_miss && !s2_xcpt && slots.orR
-    early.bits.pc := s2_vpc
-    early.bits.slot_mask := slots
-    early.bits.br_mask := VecInit(direct.map(_.bits.is_br)).asUInt & slots
-    early.bits.taken_mask := 0.U
-    early.bits.targets := VecInit(direct.map(_.bits.target))
-    when (early.valid) {
-      assert(f2_bpd_resp.pc === s2_vpc, "FAuBTB F2 update packet mismatch")
+    bpd.io.faubtb_f2_update.foreach { early =>
+      val direct = bpd.io.f2_direct_targets.get
+      val f1HasTarget = RegNext(VecInit(s1_bpd_resp.preds.map(_.predicted_pc.valid)).asUInt)
+      val slots = f2Active & ~f1HasTarget & VecInit(direct.map(_.valid)).asUInt
+      early.valid := packetAccepted && slots.orR
+      early.bits.pc := s2_vpc
+      early.bits.slot_mask := slots
+      early.bits.br_mask := VecInit(direct.map(_.bits.is_br)).asUInt & slots
+      early.bits.taken_mask := 0.U
+      early.bits.targets := VecInit(direct.map(_.bits.target))
+      when (early.valid) {
+        assert(f2_bpd_resp.pc === s2_vpc, "FAuBTB F2 update packet mismatch")
+      }
+    }
+    bpd.io.faubtb_demand_mask.foreach { mask =>
+      val f1Active = VecInit((0 until fetchWidth).map { i =>
+        f1_mask(i) && (!f1_do_redirect || i.U <= f1_redirect_idx)
+      }).asUInt
+      mask := Mux(packetAccepted, RegNext(f1Active) & f2Active, 0.U)
     }
   }
 

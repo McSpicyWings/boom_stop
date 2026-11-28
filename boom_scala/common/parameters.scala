@@ -63,6 +63,7 @@ case class BoomCoreParams(
   enableFAuBTBEarlyBRDir: Boolean = false,
   enableFAuBTBEarlyF2: Boolean = false,
   enableFAuBTBEarlyJALR: Boolean = false,
+  faubtbEarlyBufferEntries: Int = 0,
   branchPredictor: Function2[BranchPredictionBankResponse, Parameters, Tuple2[Seq[BranchPredictorBank], BranchPredictionBankResponse]] = ((resp_in: BranchPredictionBankResponse, p: Parameters) => (Nil, resp_in)),
   globalHistoryLength: Int = 64,
   localHistoryLength: Int = 32,
@@ -113,6 +114,7 @@ case class BoomCoreParams(
   val instBits: Int = 16
   require(!enableFAuBTBEarlyBRDir || enableFAuBTBEarlyBRTarget,
     "FAuBTB early branch direction requires early branch targets")
+  require(Set(0, 2, 4)(faubtbEarlyBufferEntries), "FAuBTB early buffer supports 0, 2 or 4 entries per bank")
 
   val lrscCycles: Int = 80 // worst case is 14 mispredicted branches + slop
   val retireWidth = decodeWidth
@@ -237,6 +239,7 @@ trait HasBoomCoreParameters extends freechips.rocketchip.tile.HasCoreParameters
   val enableFAuBTBEarlyJALR = boomParams.enableFAuBTBEarlyJALR
   val enableFAuBTBEarlyF3 = enableFAuBTBEarlyJAL || enableFAuBTBEarlyBRTarget || enableFAuBTBEarlyJALR
   val enableFAuBTBEarlyUpdate = enableFAuBTBEarlyF2 || enableFAuBTBEarlyF3
+  val faubtbEarlyBufferEntries = if (enableFAuBTBEarlyUpdate) boomParams.faubtbEarlyBufferEntries else 0
   val globalHistoryLength = boomParams.globalHistoryLength
   val localHistoryLength = boomParams.localHistoryLength
   val localHistoryNSets = boomParams.localHistoryNSets

@@ -212,6 +212,7 @@ abstract class BranchPredictorBank(implicit p: Parameters) extends BoomModule()(
     val faubtb_early_kill = Input(Bool())
     val faubtb_f2_update = if (enableFAuBTBEarlyF2) Some(Input(Valid(new FAuBTBEarlyBankUpdate))) else None
     val f2_direct_targets = if (enableFAuBTBEarlyF2) Some(Output(Vec(bankWidth, Valid(new FAuBTBDirectTarget)))) else None
+    val faubtb_demand_mask = if (faubtbEarlyBufferEntries > 0) Some(Input(UInt(bankWidth.W))) else None
 
     val perf = Output(new BpdPerfBundle)
   })
@@ -275,6 +276,7 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
     val faubtb_early_kill = Input(Bool())
     val faubtb_f2_update = if (enableFAuBTBEarlyF2) Some(Input(Valid(new FAuBTBEarlyUpdate))) else None
     val f2_direct_targets = if (enableFAuBTBEarlyF2) Some(Output(Vec(fetchWidth, Valid(new FAuBTBDirectTarget)))) else None
+    val faubtb_demand_mask = if (faubtbEarlyBufferEntries > 0) Some(Input(UInt(fetchWidth.W))) else None
 
     val perf = Output(new BpdPerfBundle)
   })
@@ -293,18 +295,19 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
   bpdStr.append(BoomCoreStringPrefix(f"Total bpd size: ${total_memsize / 1024} KB\n"))
   override def toString: String = bpdStr.toString
 
+  def bankSlice(mask: UInt, second: Bool): UInt = {
+    val first = mask(bankWidth - 1, 0)
+    if (nBanks == 1) first else Mux(second, mask(fetchWidth - 1, bankWidth), first)
+  }
+
   def routeEarly(source: Valid[FAuBTBEarlyUpdate], update: Valid[FAuBTBEarlyBankUpdate], i: Int): Unit = {
     val early = source.bits
     val firstBankPC = bankAlign(early.pc)
     val second = bank(early.pc) =/= i.U
-    def bankSlice(mask: UInt): UInt = {
-      val first = mask(bankWidth - 1, 0)
-      if (nBanks == 1) first else Mux(second, mask(fetchWidth - 1, bankWidth), first)
-    }
     update.bits.pc := (if (nBanks == 1) firstBankPC else Mux(second, nextBank(early.pc), firstBankPC))
-    update.bits.slot_mask := bankSlice(early.slot_mask)
-    update.bits.br_mask := bankSlice(early.br_mask)
-    update.bits.taken_mask := bankSlice(early.taken_mask)
+    update.bits.slot_mask := bankSlice(early.slot_mask, second)
+    update.bits.br_mask := bankSlice(early.br_mask, second)
+    update.bits.taken_mask := bankSlice(early.taken_mask, second)
     for (slot <- 0 until bankWidth) {
       update.bits.targets(slot) := (if (nBanks == 1) early.targets(slot)
         else Mux(second, early.targets(bankWidth + slot), early.targets(slot)))
@@ -317,6 +320,10 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
     routeEarly(io.faubtb_early_update, predictor.io.faubtb_early_update, i)
     for (source <- io.faubtb_f2_update; update <- predictor.io.faubtb_f2_update) {
       routeEarly(source, update, i)
+    }
+    predictor.io.faubtb_demand_mask.foreach { mask =>
+      val second = bank(io.resp.f2.pc) =/= i.U
+      mask := bankSlice(io.faubtb_demand_mask.get, second)
     }
     predictor.io.faubtb_early_kill := io.faubtb_early_kill
   }

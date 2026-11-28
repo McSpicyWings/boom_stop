@@ -32,10 +32,12 @@ class ComposedBranchPredictorBank(implicit p: Parameters) extends BranchPredicto
         faubtb.io.faubtb_early_update := io.faubtb_early_update
         faubtb.io.faubtb_early_kill := io.faubtb_early_kill
         faubtb.io.faubtb_f2_update.foreach(_ := io.faubtb_f2_update.get)
+        faubtb.io.faubtb_demand_mask.foreach(_ := io.faubtb_demand_mask.get)
       case _ =>
         component.io.faubtb_early_update := 0.U.asTypeOf(component.io.faubtb_early_update)
         component.io.faubtb_early_kill := false.B
         component.io.faubtb_f2_update.foreach(update => update := 0.U.asTypeOf(update))
+        component.io.faubtb_demand_mask.foreach(_ := 0.U)
     }
   }
 

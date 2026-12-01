@@ -34,9 +34,8 @@ class FAuBTBF2TBuffer2FpgaConfig extends Config(
 
 ### 服务器端生成旁表对照 bitstream
 
-从 `wpc_faubtb_f2_side_buffer` 的同一个 BOOM 提交构建表中带 F2、F3 BR 和 F3 JALR 的三组。复用同一板级 Config、Vivado 构建参数和时钟约束。固定 `f2 = true`、`brTarget = true`、`jalr = true`、`jal = false`、`brDir = false`，只把 `bufferEntries` 分别设为 `0`、`2`、`4`。
 
-为三组分别定义具名板级 Config，每组都用对应的 Scala Config 重新生成 Verilog，再综合、实现并生成 bitstream。产物可分别命名为 `faubtb-f2-br-jalr-buffer0.bit`、`faubtb-f2-br-jalr-buffer2.bit` 和 `faubtb-f2-br-jalr-buffer4.bit`。随产物记录 BOOM 提交号、板级 Config 名和 Vivado 时序结果。
+为所有组分别定义具名板级 Config，每组都用对应的 Scala Config 重新生成 Verilog，再综合、实现并生成 bitstream。比如，产物可分别命名为 `faubtb-f2-br-jalr-buffer0.bit`、`faubtb-f2-br-jalr-buffer2.bit` 和 `faubtb-f2-br-jalr-buffer4.bit`。随产物记录 BOOM 提交号、板级 Config 名和 Vivado 时序结果。
 
 用 0 项组作旁表基线。`0 → 2` 和 `0 → 4` 分别衡量两种容量下开启旁表的收益，`2 → 4` 衡量增加容量的收益。
 

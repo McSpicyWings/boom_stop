@@ -146,66 +146,67 @@
     
 
 8. 目前63个计数器对应的事件
-  - 0: cycles
-  - 1: insts
-  - 2: icache_access
-  - 3: icache_hit
-  - 4: icache_to_L2
-  - 5: itlb_access
-  - 6: itlb_hit
-  - 7: itlb_to_ptw
-  - 8: npc_from_f1
-  - 9: npc_from_f2
-  - 10: npc_from_f3
-  - 11: npc_from_core
-  - 12: fb_out_zero
-  - 13: fb_out_full
-  - 14: fb_out_notFull
-  - 15: dec_out_zero
-  - 16: dec_out_full
-  - 17: dec_out_notFull
-  - 18: brmask_stall
-  - 19: rename_stall
-  - 20: dis_out_zero
-  - 21: dis_out_full
-  - 22: dis_out_notFull
-  - 23: dis_ldq_stall
-  - 24: dis_stq_stall
-  - 25: dis_rob_stall
-  - 26: iss_uop_num
-  - 27: iss_val_zero
-  - 28: iss_val_full
-  - 29: iss_val_notFull
-  - 30: spec_miss_issuop
-  - 31: exe_is_ld
-  - 32: exe_is_st
-  - 33: dtlb_access
-  - 34: dtlb_miss_num
-  - 35: dtlb_to_ptw
-  - 36: dcache_access
-  - 37: dcache_nack_num
-  - 38: dcache_to_L2
-  - 39: exe_is_br
-  - 40: exe_is_jalr
-  - 41: exe_is_ret
-  - 42: exe_is_jalrcall
-  - 43: exe_misp_br
-  - 44: exe_misp_jalr
-  - 45: exe_misp_ret
-  - 46: exe_misp_jalrcall
-  - 47: com_is_ld
-  - 48: com_is_st
-  - 49: com_is_br
-  - 50: com_is_jalr
-  - 51: com_is_ret
-  - 52: com_is_jalrcall
-  - 53: com_misp_br
-  - 54: com_misp_jalr
-  - 55: com_misp_ret
-  - 56: com_misp_jalrcall
-  - 57: l2tlb_miss
-  - 58: misalign_excpt
-  - 59: lstd_pagefault
-  - 60: fetch_pagefault
-  - 61: mini_exception
-  - 62: rollback_cycles
+  - event 0,  cycles
+  - event 1,  insts
+  - event 2,  npc_from_f1
+  - event 3,  npc_from_f2
+  - event 4,  npc_from_f3
+  - event 5,  npc_from_core
+  - event 6,  exe_is_br
+  - event 7,  exe_is_jalr
+  - event 8,  exe_is_ret
+  - event 9,  exe_is_jalrcall
+  - event 10, exe_misp_br
+  - event 11, exe_misp_jalr
+  - event 12, exe_misp_ret
+  - event 13, exe_misp_jalrcall
+  - event 14, com_is_br
+  - event 15, com_is_jalr
+  - event 16, com_is_ret
+  - event 17, com_is_jalrcall
+  - event 18, com_misp_br
+  - event 19, com_misp_jalr
+  - event 20, com_misp_ret
+  - event 21, com_misp_jalrcall
+  - event 22, tage_any_hit
+  - event 23, tage_provider_t0
+  - event 24, tage_provider_t1
+  - event 25, tage_provider_t2
+  - event 26, tage_provider_t3
+  - event 27, tage_provider_t4
+  - event 28, tage_provider_t5
+  - event 29, tage_alloc_attempt
+  - event 30, tage_alloc_success
+  - event 31, tage_alloc_fail
+  - event 32, loop_override_cnt
+  - event 33, commit_jump_src_decode_ras
+  - event 34, loop_pcnt_modified
+  - event 35, commit_jump_src_core
+  - event 36, tage_alloc_t0
+  - event 37, tage_alloc_t1
+  - event 38, tage_alloc_t2
+  - event 39, tage_alloc_t3
+  - event 40, tage_alloc_t4
+  - event 41, tage_alloc_t5
+  - event 42, tage_alloc_fail_no_provider
+  - event 43, tage_alloc_fail_provider_t0
+  - event 44, tage_alloc_fail_provider_t1
+  - event 45, tage_alloc_fail_provider_t2
+  - event 46, tage_alloc_fail_provider_t3
+  - event 47, tage_alloc_fail_provider_t4
+  - event 48, commit_all_src_seq
+  - event 49, commit_all_src_f1
+  - event 50, commit_all_src_f2
+  - event 51, commit_all_src_f3
+  - event 52, commit_all_src_decode_ras
+  - event 53, commit_all_src_core
+  - event 54, commit_br_src_seq
+  - event 55, commit_br_src_f1
+  - event 56, commit_br_src_f2
+  - event 57, commit_br_src_f3
+  - event 58, commit_br_src_decode_ras
+  - event 59, commit_br_src_core
+  - event 60, commit_jump_src_seq
+  - event 61, commit_jump_src_f1
+  - event 62, commit_jump_src_f2
+  - event 63, commit_jump_src_f3

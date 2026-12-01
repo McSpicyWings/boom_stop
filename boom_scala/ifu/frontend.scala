@@ -563,19 +563,34 @@ class BoomFrontendModule(outer: BoomFrontend) extends LazyModuleImp(outer)
   if (enableFAuBTBEarlyF2 || faubtbEarlyBufferEntries > 0) {
     val packetAccepted = useBPD.B && f3.io.enq.fire() && !f3_clear && !s2_is_replay &&
       !s2_tlb_miss && !s2_xcpt
+    val f2Override = s2_fsrc === BSRC_2
     val f2Active = VecInit((0 until fetchWidth).map { i =>
       f2_mask(i) && (!f2_do_redirect || i.U <= f2_redirect_idx)
     }).asUInt
     bpd.io.faubtb_f2_update.foreach { early =>
       val direct = bpd.io.f2_direct_targets.get
-      val f1HasTarget = RegNext(VecInit(s1_bpd_resp.preds.map(_.predicted_pc.valid)).asUInt)
-      val slots = f2Active & ~f1HasTarget & VecInit(direct.map(_.valid)).asUInt
-      early.valid := packetAccepted && slots.orR
+      val f1Preds = RegNext(s1_bpd_resp.preds)
+      val slots = Wire(Vec(fetchWidth, Bool()))
+      val branches = Wire(Vec(fetchWidth, Bool()))
+      val taken = Wire(Vec(fetchWidth, Bool()))
+      val targets = Wire(Vec(fetchWidth, UInt(vaddrBitsExtended.W)))
+      for (i <- 0 until fetchWidth) {
+        val f2Pred = f2_bpd_resp.preds(i)
+        val fromBTB = direct(i).valid
+        val fromF1Cancel = !fromBTB && f1Preds(i).predicted_pc.valid && f1Preds(i).is_br &&
+          f2Pred.is_br && f1Preds(i).taken && !f2Pred.taken
+        val isBr = Mux(fromBTB, direct(i).bits.is_br, true.B)
+        slots(i) := f2Active(i) && (fromBTB || fromF1Cancel)
+        branches(i) := slots(i) && isBr
+        taken(i) := slots(i) && (!isBr || f2Pred.taken)
+        targets(i) := Mux(fromBTB, direct(i).bits.target, f1Preds(i).predicted_pc.bits)
+      }
+      early.valid := packetAccepted && f2Override && slots.asUInt.orR
       early.bits.pc := s2_vpc
-      early.bits.slot_mask := slots
-      early.bits.br_mask := VecInit(direct.map(_.bits.is_br)).asUInt & slots
-      early.bits.taken_mask := 0.U
-      early.bits.targets := VecInit(direct.map(_.bits.target))
+      early.bits.slot_mask := slots.asUInt
+      early.bits.br_mask := branches.asUInt
+      early.bits.taken_mask := taken.asUInt
+      early.bits.targets := targets
       when (early.valid) {
         assert(f2_bpd_resp.pc === s2_vpc, "FAuBTB F2 update packet mismatch")
       }
@@ -989,8 +1004,9 @@ class BoomFrontendModule(outer: BoomFrontend) extends LazyModuleImp(outer)
   earlyFAuBTB := 0.U.asTypeOf(earlyFAuBTB)
   if (useBPD && enableFAuBTBEarlyF3) {
     val prediction = f3_bpd_resp.io.deq
+    val f3Override = f3_fetch_bundle.fsrc === BSRC_3
     val packetAccepted = f4.io.enq.fire() && prediction.valid && !f3_clear &&
-      !f3_fetch_bundle.xcpt_pf_if && !f3_fetch_bundle.xcpt_ae_if
+      !f3_fetch_bundle.xcpt_pf_if && !f3_fetch_bundle.xcpt_ae_if && f3Override
     val slots = Wire(Vec(fetchWidth, Bool()))
     val branches = Wire(Vec(fetchWidth, Bool()))
     val taken = Wire(Vec(fetchWidth, Bool()))

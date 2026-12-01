@@ -43,14 +43,13 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
     val tag   = UInt(tagSz.W)
     val ctr   = UInt(2.W)
     val entry_valid = Bool()
-    val target_valid = Bool()
     val ctr_valid = Bool()
-    val f3_dir_valid = Bool()
-    val f3_taken = Bool()
+    val early_dir_valid = Bool()
+    val early_taken = Bool()
   }
 
   def branchTaken(entry: MicroBTBMeta): Bool =
-    Mux(entry.f3_dir_valid, entry.f3_taken, entry.ctr_valid && entry.ctr(1))
+    Mux(entry.early_dir_valid, entry.early_taken, entry.ctr_valid && entry.ctr(1))
 
   class MicroBTBPredictMeta extends Bundle {
     val hits  = Vec(bankWidth, Bool())
@@ -111,7 +110,7 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
 
   for (w <- 0 until bankWidth) {
     val entry_meta = meta(s1_hit_ways(w))(w)
-    val mainValid = s1_valid && s1_hits(w) && entry_meta.target_valid
+    val mainValid = s1_valid && s1_hits(w)
     val mainOffset = btb(s1_hit_ways(w))(w).offset
     val offset = WireDefault(mainOffset)
     val isBr = WireDefault(entry_meta.is_br)
@@ -179,7 +178,7 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
     slot.valid := earlyS1.slot_mask(i) && targetFits(target, delta)
     slot.offset := delta
     slot.is_br := earlyS1.br_mask(i)
-    slot.dir_valid := earlyIsF3 && enableFAuBTBEarlyBRDir.B && slot.is_br
+    slot.dir_valid := ((earlyIsF3 && enableFAuBTBEarlyBRDir.B) || (!earlyIsF3 && enableFAuBTBEarlyF2.B)) && slot.is_br
     slot.taken := slot.dir_valid && earlyS1.taken_mask(i)
   }
 
@@ -226,33 +225,42 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
     val isBr = Mux(doCommit, commit.br_mask(slot), candidate.is_br)
     val sameTag = entry.entry_valid && entry.tag === updateTag
     val same = sameTag && entry.is_br === isBr
-    val changed = !same || !entry.target_valid || data.offset =/= candidate.offset ||
+    val changed = !same || data.offset =/= candidate.offset ||
       (candidate.dir_valid && branchTaken(entry) =/= candidate.taken)
     val needsBuffer = useSideBuffer.B && !doPromotion && entry.entry_valid && !sameTag
     mainFill(slot) := canWriteEarly && candidate.valid && !needsBuffer
     bufferFill(slot) := canWriteEarly && candidate.valid && needsBuffer
 
     when (doCommit && commitMask(slot)) {
-      entry.tag := updateTag
-      entry.entry_valid := true.B
-      entry.is_br := isBr
       when (actualTaken(slot)) {
         val delta = targetDelta(commit.pc, commit.target, slot)
         val fits = targetFits(commit.target, delta)
-        entry.target_valid := fits
-        when (fits) { data.offset := delta }
-      }.elsewhen (!same) {
-        entry.target_valid := false.B
+        when (fits) {
+          entry.tag := updateTag
+          entry.entry_valid := true.B
+          entry.is_br := isBr
+          data.offset := delta
+          entry.ctr_valid := isBr
+          entry.ctr := Mux(isBr,
+            Mux(same && entry.ctr_valid, bimWrite(entry.ctr, true.B), 3.U),
+            1.U)
+          entry.early_dir_valid := false.B
+        }.elsewhen (sameTag) {
+          entry.entry_valid := false.B
+          entry.ctr_valid := false.B
+          entry.early_dir_valid := false.B
+        }
+      }.otherwise {
+        entry.tag := updateTag
+        entry.entry_valid := true.B
+        entry.is_br := true.B
+        entry.ctr_valid := true.B
+        entry.ctr := Mux(same && entry.ctr_valid, bimWrite(entry.ctr, false.B), 0.U)
+        entry.early_dir_valid := false.B
       }
-      entry.ctr_valid := isBr
-      entry.ctr := Mux(isBr,
-        Mux(same && entry.ctr_valid, bimWrite(entry.ctr, actualTaken(slot)), Mux(actualTaken(slot), 3.U, 0.U)),
-        1.U)
-      entry.f3_dir_valid := false.B
     }.elsewhen (mainFill(slot) && changed) {
       entry.tag := updateTag
       entry.entry_valid := true.B
-      entry.target_valid := true.B
       entry.is_br := isBr
       data.offset := candidate.offset
       when (!same) {
@@ -260,8 +268,8 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
         entry.ctr_valid := false.B
       }
       when (candidate.dir_valid || !same) {
-        entry.f3_dir_valid := candidate.dir_valid
-        entry.f3_taken := candidate.taken
+        entry.early_dir_valid := candidate.dir_valid
+        entry.early_taken := candidate.taken
       }
     }
   }
@@ -320,7 +328,7 @@ class FAMicroBTBBranchPredictorBank(params: BoomFAMicroBTBParams = BoomFAMicroBT
   }
 
   when (killEarly) {
-    for (way <- meta; entry <- way) { entry.f3_dir_valid := false.B }
+    for (way <- meta; entry <- way) { entry.early_dir_valid := false.B }
   }
 
 }

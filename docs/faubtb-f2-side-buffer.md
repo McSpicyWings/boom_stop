@@ -1,52 +1,123 @@
-# FAuBTB 的 F2 提前填充与旁表
+# FAuBTB 提前更新与旁表配置指南
 
-`wpc_faubtb_early_update` 上的 `T` 只启用 F3 的 BR 静态目标提前填充。`wpc_faubtb_f2_side_buffer` 从 `T` 派生，增加 F2 直接目标提前填充、F3 JALR 目标提前填充和可选旁表。对照组 B 使用原板级配置及同一分支的公共 FAuBTB 实现。[原 F3 提前更新说明](faubtb-early-update.md)
+本分支（`wpc_faubtb_f2_side_buffer`）支持在同一份 BOOM 代码下通过 Scala Config mixin 一键切换 **原始 `wpc_dev` FAuBTB（`raw`）**、**新版公共 FAuBTB 基线（`B`）** 以及各类 **包级前端重定向覆盖驱动的 F2/F3 提前更新与旁表实验组**，便于服务器端批量生成 Vivado bitstream 对照测试。[早期 F3 提前更新说明](faubtb-early-update.md)
 
-## 配置
+## 1. 参数与 Mixin 总览
 
-将一个 `WithFAuBTBEarlyUpdate` mixin 放在板级 Config 左侧，使用命名参数组合所需功能。各布尔参数默认关闭，`bufferEntries` 默认为 `0`。工程使用 `boom.v3` 包时，对应的 mixin 位于 `boom.v3.common`。
-
-| 实验组 | Config 左侧的 BOOM mixin |
-| --- | --- |
-| B | 使用原板级 Config |
-| T · F3 仅 BR 静态目标 | `new WithFAuBTBEarlyT` 或 `new WithFAuBTBEarlyUpdate(brTarget = true)` |
-| F2 仅直接目标 | `new WithFAuBTBEarlyF2` 或 `new WithFAuBTBEarlyUpdate(f2 = true)` |
-| F2 直接目标 + F3 BR 静态目标 | `new WithFAuBTBEarlyUpdate(f2 = true, brTarget = true)` |
-| F3 仅 JALR 目标 | `new WithFAuBTBEarlyUpdate(jalr = true)` |
-| F3 BR + JALR 目标 | `new WithFAuBTBEarlyUpdate(brTarget = true, jalr = true)` |
-| F2 直接目标 + F3 BR、JALR + 旁表关闭 | `new WithFAuBTBEarlyUpdate(f2 = true, brTarget = true, jalr = true, bufferEntries = 0)` |
-| F2 直接目标 + F3 BR、JALR + 每 bank 2 项旁表 | `new WithFAuBTBEarlyUpdate(f2 = true, brTarget = true, jalr = true, bufferEntries = 2)` |
-| F2 直接目标 + F3 BR、JALR + 每 bank 4 项旁表 | `new WithFAuBTBEarlyUpdate(f2 = true, brTarget = true, jalr = true, bufferEntries = 4)` |
-| F3 仅 BR + 每 bank 4 项旁表 | `new WithFAuBTBEarlyUpdate(brTarget = true, bufferEntries = 4)` |
-| JT · F3 JAL + BR 静态目标 | `new WithFAuBTBEarlyUpdate(jal = true, brTarget = true)` |
-| JTD · JT + F3 BR 方向覆盖 | `new WithFAuBTBEarlyJTD` 或 `new WithFAuBTBEarlyUpdate(jal = true, brTarget = true, brDir = true)` |
-
-`jal` 控制 F3 的直接 JAL，`jalr` 控制 F3 的间接跳转和返回，两者可独立启用。`brDir` 需要 `brTarget = true`。`bufferEntries` 可取 `0`、`2` 或 `4`，并可与任一提前写入源组合。取非零值且至少启用一个提前写入源时，才生成旁表。F2 需要预测器组合含主 BTB，任一提前写入都需要 FAuBTB。
-
-例如，基于现有 `ExistingFpgaConfig` 构建 `F2 + T` 与 2 项旁表，可以在板级工程中声明以下 Config 并选择 `FAuBTBF2TBuffer2FpgaConfig`。
+在板级 Config 左侧叠加 `WithFAuBTBEarlyUpdate`（或其快捷子类）即可选择具体版本。
+- FPGA 工程（使用 `boom_scala` 的 `boom.common` 包）请引用 `boom.common.WithFAuBTB*`；
+- Chipyard `boom.v3` 工程请引用 `boom.v3.common.WithFAuBTB*`。
 
 ```scala
-class FAuBTBF2TBuffer2FpgaConfig extends Config(
-  new boom.v3.common.WithFAuBTBEarlyUpdate(f2 = true, brTarget = true, bufferEntries = 2) ++
+class WithFAuBTBEarlyUpdate(
+  jal: Boolean = false,        // F3 覆盖时提前写直接 JAL 目标
+  brTarget: Boolean = false,   // F3 覆盖时提前写 BR 静态目标
+  brDir: Boolean = false,      // F3 覆盖时同时写 BR 预测方向（要求 brTarget = true）
+  f2: Boolean = false,         // F2 覆盖时用主 BTB 直接目标 + BIM 方向更新 FAuBTB
+  jalr: Boolean = false,       // F3 覆盖时写 JALR / RET(RAS) 目标
+  bufferEntries: Int = 0,      // 每 bank 旁表项数：0 / 2 / 4（仅启用提前更新时生效）
+  raw: Boolean = false         // 启用原始 wpc_dev FAuBTB（与以上任意功能互斥）
+)
+```
+
+快捷子类：
+- `WithFAuBTBRaw` 等价于 `WithFAuBTBEarlyUpdate(raw = true)`
+- `WithFAuBTBEarlyT` 等价于 `WithFAuBTBEarlyUpdate(brTarget = true)`
+- `WithFAuBTBEarlyF2` 等价于 `WithFAuBTBEarlyUpdate(f2 = true)`
+- `WithFAuBTBEarlyJTD` 等价于 `WithFAuBTBEarlyUpdate(jal = true, brTarget = true, brDir = true)`
+
+约束条件（elaboration 期由 `require` 检查）：
+- `raw = true` 不能与任何提前更新开关（`jal`/`brTarget`/`brDir`/`f2`/`jalr`）或非零 `bufferEntries` 同时开启。
+- `brDir = true` 必须配合 `brTarget = true`。
+- `bufferEntries` 仅支持 `0`、`2`、`4`；仅当至少开启一个提前更新源且 `bufferEntries > 0` 时才生成旁表。
+- `f2 = true` 要求预测器组合包含主 BTB；所有提前更新均要求包含 FAuBTB。
+
+## 2. 全版本配置对照表（用于 Vivado 生成 Bitstream）
+
+### 基线组（无 F2/F3 提前更新）
+
+| 实验组 | Config 左侧的 BOOM mixin | 关键参数 | 主表与更新语义 | 推荐 bitstream 命名 |
+| --- | --- | --- | --- | --- |
+| **raw（原始 `wpc_dev`）** | `new WithFAuBTBRaw` 或 `new WithFAuBTBEarlyUpdate(raw = true)` | `raw=T` | 与 `wpc_dev` 原版完全一致：仅 `is_br`/`tag`/`ctr`，无 `entry_valid`、无偏移越界检查；提交时使用 FTQ 带回的预测期 `write_way` 与 `meta.hits`（可能出现同 PC 占多表项） | `faubtb-raw.bit` |
+| **B（新版公共基线）** | 不加 mixin（使用原板级 Config）或 `new WithFAuBTBEarlyUpdate()` | 全 `false`, `buf=0` | 仅提交更新（无 F2/F3 提前更新）；无 `target_valid`（NT 提交与 F1 `ghist` 行为和 `raw` 一致）；改为 `entry_valid` + 提交时查当前表 `groupHits` 选路（消除同 PC 多表项）+ 按当前表命中训练 `ctr` + 越界 taken 保护 | `faubtb-B.bit` |
+
+### 非旁表实验组（`bufferEntries = 0`，均基于新版主表 + 包级前端重定向覆盖触发）
+
+| 实验组 | Config 左侧的 BOOM mixin | `f2` | `jal` | `brTarget` | `brDir` | `jalr` | 更新内容摘要 | 推荐 bitstream 命名 |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | --- | --- |
+| **F2** | `new WithFAuBTBEarlyF2` 或 `new WithFAuBTBEarlyUpdate(f2 = true)` | T | F | F | F | F | 仅 F2 覆盖（`BSRC_2`）时写主 BTB 直接 BR/JAL 目标及 BIM 方向（含取消 F1 Taken BR），下次 F1 直接预测 Taken/NT | `faubtb-f2.bit` |
+| **T** | `new WithFAuBTBEarlyT` 或 `new WithFAuBTBEarlyUpdate(brTarget = true)` | F | F | T | F | F | 仅 F3 覆盖（`BSRC_3`）时写 BR 预译码静态目标（不写方向） | `faubtb-T.bit` |
+| **F2+BR** | `new WithFAuBTBEarlyUpdate(f2 = true, brTarget = true)` | T | F | T | F | F | F2 覆盖（目标+方向）+ F3 覆盖 BR 静态目标 | `faubtb-f2-br.bit` |
+| **JT** | `new WithFAuBTBEarlyUpdate(jal = true, brTarget = true)` | F | T | T | F | F | F3 覆盖时写直接 JAL + BR 静态目标（不写 BR 方向） | `faubtb-JT.bit` |
+| **JTD** | `new WithFAuBTBEarlyJTD` 或 `new WithFAuBTBEarlyUpdate(jal = true, brTarget = true, brDir = true)` | F | T | T | T | F | F3 覆盖时写直接 JAL + BR 静态目标 + F3 BR 方向覆盖 | `faubtb-JTD.bit` |
+| **F2+JTD** | `new WithFAuBTBEarlyUpdate(f2 = true, jal = true, brTarget = true, brDir = true)` | T | T | T | T | F | F2 覆盖（直接目标+BIM 方向）+ F3 覆盖（JAL+BR 目标+TAGE/Loop 方向） | `faubtb-f2-jtd.bit` |
+| **JALR** | `new WithFAuBTBEarlyUpdate(jalr = true)` | F | F | F | F | T | 仅 F3 覆盖时写 JALR（BPD 目标）与 RET（有效 RAS 栈顶） | `faubtb-jalr.bit` |
+| **BR+JALR** | `new WithFAuBTBEarlyUpdate(brTarget = true, jalr = true)` | F | F | T | F | T | F3 覆盖时写 BR 静态目标 + JALR/RET 目标 | `faubtb-br-jalr.bit` |
+| **ALL/0** | `new WithFAuBTBEarlyUpdate(f2 = true, brTarget = true, jalr = true, bufferEntries = 0)` | T | F | T | F | T | F2 + F3 BR + F3 JALR，关闭旁表（作旁表对照基线） | `faubtb-f2-br-jalr-buf0.bit` |
+
+### 旁表实验组（`bufferEntries = 2 / 4`）
+
+| 实验组 | Config 左侧的 BOOM mixin | 关键参数 | 说明 | 推荐 bitstream 命名 |
+| --- | --- | --- | --- | --- |
+| **BR/4** | `new WithFAuBTBEarlyUpdate(brTarget = true, bufferEntries = 4)` | `brTarget=T, buf=4` | T + 每 bank 4 项冲突旁表 | `faubtb-br-buf4.bit` |
+| **ALL/2** | `new WithFAuBTBEarlyUpdate(f2 = true, brTarget = true, jalr = true, bufferEntries = 2)` | `f2=T, brTarget=T, jalr=T, buf=2` | ALL + 每 bank 2 项冲突旁表 | `faubtb-f2-br-jalr-buf2.bit` |
+| **ALL/4** | `new WithFAuBTBEarlyUpdate(f2 = true, brTarget = true, jalr = true, bufferEntries = 4)` | `f2=T, brTarget=T, jalr=T, buf=4` | ALL + 每 bank 4 项冲突旁表 | `faubtb-f2-br-jalr-buf4.bit` |
+
+## 3. Vivado 生成 Bitstream 操作指引
+
+### 板级 Config 声明示例
+
+基于现有板级配置 `ExistingFpgaConfig`，在板级 Scala 工程中为每个待测版本声明具名 Config（若工程使用 `boom.v3` 包，将 `boom.common` 替换为 `boom.v3.common`）：
+
+```scala
+// 1. 原始 wpc_dev FAuBTB 对照组
+class FAuBTBRawFpgaConfig extends Config(
+  new boom.common.WithFAuBTBRaw ++
+  new ExistingFpgaConfig
+)
+
+// 2. 新版公共 FAuBTB 基线组（不叠加任何提前更新）
+class FAuBTBBaseFpgaConfig extends Config(
+  new ExistingFpgaConfig
+)
+
+// 3. F2 包级覆盖（含 BR 方向）
+class FAuBTBF2FpgaConfig extends Config(
+  new boom.common.WithFAuBTBEarlyF2 ++
+  new ExistingFpgaConfig
+)
+
+// 4. F3 包级覆盖（JTD：JAL + BR 目标 + BR 方向）
+class FAuBTBJTDFpgaConfig extends Config(
+  new boom.common.WithFAuBTBEarlyJTD ++
+  new ExistingFpgaConfig
+)
+
+// 5. F2 + F3 全开示例（无旁表）
+class FAuBTBF2JTDFpgaConfig extends Config(
+  new boom.common.WithFAuBTBEarlyUpdate(f2 = true, jal = true, brTarget = true, brDir = true) ++
   new ExistingFpgaConfig
 )
 ```
 
-### 服务器端生成旁表对照 bitstream
+### 建议的实验对照维度
 
+为所有待测组分别用对应的 Scala Config 重新生成 Verilog，再走 Vivado 综合、实现并生成 bitstream，并随产物记录 **BOOM 提交号、板级 Config 名、Vivado 时序裕量（WNS/TNS）和目标时钟频率**：
 
-为所有组分别定义具名板级 Config，每组都用对应的 Scala Config 重新生成 Verilog，再综合、实现并生成 bitstream。比如，产物可分别命名为 `faubtb-f2-br-jalr-buffer0.bit`、`faubtb-f2-br-jalr-buffer2.bit` 和 `faubtb-f2-br-jalr-buffer4.bit`。随产物记录 BOOM 提交号、板级 Config 名和 Vivado 时序结果。
+1. **`raw → B`**：单独量化“新版提交选路（消除同 PC 多表项）+ 当前表计数训练 + 越界保护”本身带来的 IPC 与面积/时序差异。
+2. **`B → F2 / T / JT / JTD / F2+BR / F2+JTD / ALL/0`**：在完全相同的主表结构下，干净剥离“包级前端重定向覆盖驱动提前更新”的净收益。
+3. **`raw → 各实验组`**：评估端到端相对原始 `wpc_dev` 的总收益。
+4. **`ALL/0 → ALL/2 → ALL/4`（或 `T → BR/4`）**：固定写入源后，评估旁表保护与容量的收益。
 
-用 0 项组作旁表基线。`0 → 2` 和 `0 → 4` 分别衡量两种容量下开启旁表的收益，`2 → 4` 衡量增加容量的收益。
+## 4. 候选来源和写入时序
 
-## 候选来源和写入时序
-
+- **raw** 完全沿用 `wpc_dev` 原版 FAuBTB：仅在 ROB 提交时写回，按预测阶段经 FTQ 带回的 `write_way` 和 `meta.hits` 写入，不启用任何 F2/F3 提前更新或旁表。
 - **F2** 仅在非重放取指包进入 F3 且发生包级前端重定向覆盖（`s2_fsrc === BSRC_2`）时发出提前写入。候选来自同一取指包 `f2Active` 前缀内的两类槽位：一是 F2 主 BTB 命中经过提交训练的 BR 或直接 JAL 目标（核对训练时的 tag、指令类型以及扩展目标的完整索引/way/槽位，BTB 快速修复会清除填充资格），二是主 BTB 未提供直接目标但 F2 取消了 F1 预测 Taken 的 BR。F2 同时携带 BIM 预测方向（写入 `early_dir_valid`/`early_taken`），使 F2 覆盖 Taken BR 后，下一次 F1 取指即可直接预测 Taken。
 - **F3** 仅在 F4 接收有效取指包且发生包级前端重定向覆盖（`f3_fetch_bundle.fsrc === BSRC_3`）时按指令类型取候选。BR 和 JAL 使用预译码静态目标，普通 JALR 要有有效的 BPD 目标，启用 RAS 时返回指令使用同包已知有效的 RAS 栈顶（栈顶有效性随 FTQ 恢复）。F3 可选的 BR 方向来自同包 BPD 响应。由于 F3 重定向时会拉高 `f2_clear`，同拍 F2 不会接受新包，两者天然互斥。
 - 提前请求按取指包 PC 映射到物理 bank，各 bank 有独立写入选择。F2 或 F3 接收后寄存一级，再写入。写入拍的优先级依次为真实提交、已验证的旁表晋升、提前请求。同 bank 的低优先级提前请求在碰撞时丢弃，待晋升项保留到后续可用写入拍。
-- 目标须为偶地址，且目标相对该 bank 槽 PC 的偏移须能以 FAuBTB 的有符号偏移编码表示。FAuBTB 主表不保留 `target_valid`，提交 NT 分支时与原版 `wpc_dev` 一致写入 `entry_valid`/`is_br`/`ctr`，保持基线 B 的 F1 `ghist` 行为与原版一致；越界的 taken 提交不再写入截断偏移（若同 tag 已存在则置无效）。BR 的提交更新继续训练主表的 2-bit 方向计数器并清除 `early_dir_valid`。
+- 目标须为偶地址，且目标相对该 bank 槽 PC 的偏移须能以 FAuBTB 的有符号偏移编码表示。新版 FAuBTB 主表不保留 `target_valid`，提交 NT 分支时与原版 `wpc_dev` 一致写入 `entry_valid`/`is_br`/`ctr`，保持基线 B 的 F1 `ghist` 行为与原版一致；越界的 taken 提交不再写入截断偏移（若同 tag 已存在则置无效）。BR 的提交更新继续训练主表的 2-bit 方向计数器并清除 `early_dir_valid`。
 
-## 旁表如何保护主表
+## 5. 旁表如何保护主表
 
 每个物理 bank 有 `bufferEntries` 个 tag 组。一个 tag 组可保留同一取指块各槽的候选。提前请求先在主表的同 tag 组或空槽写入，发生不同 tag 的槽冲突时，只把冲突槽送到旁表。旁表按同 tag、空项、轮转替换的顺序选择位置。
 
@@ -54,21 +125,11 @@ F1 先取主表有效目标，缺项时才可从旁表同 tag、同槽取得目�
 
 全局前端冲刷取消在途请求和待晋升状态，清除 BR 临时方向覆盖，保留已存目标。真实 taken 提交和相应槽位的 BTB 快速修复会撤销同槽旁表候选。真实 NT 提交可保留同槽 BR 的已知 taken 目标，方向由主表提交计数器接管。
 
-## 验证与复现
+## 6. 验证与复现
 
-本机使用 Chipyard 1.13.0、`LargeBoomV3Config` 和 Verilator 5.030。构建脚本把两条分支的差异应用到同版本 v3 的临时副本。可用 `FAUBTB_V3_BASELINE` 指定 v3 基线，`FAUBTB_WORK_DIR` 指定临时构建目录。板上继续用现有读计数器程序读取 E0–E63，配对运行时使用相同切片和采样窗口。
+本机使用 Chipyard 1.13.0、`LargeBoomV3Config` / `MediumBoomV3Config` 和 Verilator 5.030。板上继续用现有读计数器程序读取 E0–E63，配对运行时使用相同切片和采样窗口。
 
-`T` 与 `F2 + F3 BR + F3 JALR + 2 项旁表` 都生成了整核 simulator，并通过 BEQ、JAL、JALR、RVC 和裸机定向负载。裸机负载的退休指令数均为 15,502，校验值均为 4,615。`T` 的窗口为 27,841 核周期，组合版为 27,836 核周期。板上 SPEC 切片和时钟频率需用实际 bitstream 测量。[T 负载](../analysis/1128-faubtb-update/T-workload.log) · [组合版负载](../analysis/1128-faubtb-update/combined-workload.log)
-
-F2-only、F3 JALR-only、F3 BR 加 4 项旁表均生成整核 RTL。定向回归覆盖了直接目标类型、tag 与扩展目标所有权、BTB 修复、同 tag 与空槽写入、满槽保护、已接受需求晋升、冲刷、提交优先和每槽独立验证。旧 F3 路径的方向、偏移和双 bank 回归也通过。[F2](../analysis/1128-faubtb-update/unit-f2.log) · [2 项旁表](../analysis/1128-faubtb-update/unit-side2.log) · [4 项旁表](../analysis/1128-faubtb-update/unit-side4.log) · [旧 F3](../analysis/1128-faubtb-update/unit-legacy-f3.log)
-
-```bash
-results=/root/project/boom_stop/analysis/1128-faubtb-update
-bash "$results/build.sh" T
-bash "$results/build.sh" new
-bash "$results/build.sh" new rtl WithFAuBTBEarlyF2
-bash "$results/build.sh" new rtl WithFAuBTBTestJALROnly
-bash "$results/build.sh" new rtl WithFAuBTBTestBR4
-bash "$results/unit.sh"
-bash "$results/run.sh"
-```
+- 历史构建与复现脚本位于 `analysis/1128-faubtb-update/`（可用 `FAUBTB_V3_BASELINE` 指定 v3 基线，`FAUBTB_WORK_DIR` 指定临时构建目录）。
+- 本次新增 `raw` 与包级覆盖更新后，已在 Verilator 5.030 下通过：
+  - 定向 RTL 单元测试：`raw`、`base (B)`、`f2`、`t`、`jtd`、`side2`；
+  - 整核 BOOM Verilator 仿真（`rv64ui-p-beq`、`rv64ui-p-jal`、`rv64ui-p-jalr`、`rv64uc-p-rvc` 及裸机定向负载）：`WithFAuBTBRaw`、`LargeBoomV3Config (B)`、`WithFAuBTBEarlyF2`、`ALL/0`、`WithFAuBTBEarlyJTD` 及单 bank `MediumBoomV3Config + WithFAuBTBEarlyF2`。

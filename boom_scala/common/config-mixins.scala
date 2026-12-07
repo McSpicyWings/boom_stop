@@ -52,6 +52,8 @@ class WithFAuBTBEarlyT extends WithFAuBTBEarlyUpdate(jal = false, brTarget = tru
 
 class WithFAuBTBEarlyF2 extends WithFAuBTBEarlyUpdate(f2 = true)
 
+class WithFAuBTBEarlyF2JT extends WithFAuBTBEarlyUpdate(f2 = true, jal = true, brTarget = true, brDir = false)
+
 class WithFAuBTBEarlyJTD extends WithFAuBTBEarlyUpdate(jal = true, brTarget = true, brDir = true)
 
 class WithBoomCommitLogPrintf extends Config((site, here, up) => {

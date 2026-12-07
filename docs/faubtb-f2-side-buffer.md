@@ -24,6 +24,7 @@ class WithFAuBTBEarlyUpdate(
 - `WithFAuBTBRaw` 等价于 `WithFAuBTBEarlyUpdate(raw = true)`
 - `WithFAuBTBEarlyT` 等价于 `WithFAuBTBEarlyUpdate(brTarget = true)`
 - `WithFAuBTBEarlyF2` 等价于 `WithFAuBTBEarlyUpdate(f2 = true)`
+- `WithFAuBTBEarlyF2JT` 等价于 `WithFAuBTBEarlyUpdate(f2 = true, jal = true, brTarget = true, brDir = false)`（即 `F2(Tgt+Dir) + F3(BR+JAL)`）
 - `WithFAuBTBEarlyJTD` 等价于 `WithFAuBTBEarlyUpdate(jal = true, brTarget = true, brDir = true)`
 
 约束条件（elaboration 期由 `require` 检查）：
@@ -48,6 +49,7 @@ class WithFAuBTBEarlyUpdate(
 | **F2** | `new WithFAuBTBEarlyF2` 或 `new WithFAuBTBEarlyUpdate(f2 = true)` | T | F | F | F | F | 仅 F2 覆盖（`BSRC_2`）时写主 BTB 直接 BR/JAL 目标及 BIM 方向（含取消 F1 Taken BR），下次 F1 直接预测 Taken/NT | `faubtb-f2.bit` |
 | **T** | `new WithFAuBTBEarlyT` 或 `new WithFAuBTBEarlyUpdate(brTarget = true)` | F | F | T | F | F | 仅 F3 覆盖（`BSRC_3`）时写 BR 预译码静态目标（不写方向） | `faubtb-T.bit` |
 | **F2+BR** | `new WithFAuBTBEarlyUpdate(f2 = true, brTarget = true)` | T | F | T | F | F | F2 覆盖（目标+方向）+ F3 覆盖 BR 静态目标 | `faubtb-f2-br.bit` |
+| **F2+JT（`F2(Tgt+Dir) + F3(BR+JAL)`）** | `new WithFAuBTBEarlyF2JT` 或 `new WithFAuBTBEarlyUpdate(f2 = true, jal = true, brTarget = true)` | T | T | T | F | F | **推荐稳定组合**：F2 覆盖（主 BTB 直接目标+BIM 方向）+ F3 覆盖（仅 BR 与直接 JAL 静态目标；不写 F3 历史相关方向与动态 JALR/RET） | `faubtb-f2-jt.bit` |
 | **JT** | `new WithFAuBTBEarlyUpdate(jal = true, brTarget = true)` | F | T | T | F | F | F3 覆盖时写直接 JAL + BR 静态目标（不写 BR 方向） | `faubtb-JT.bit` |
 | **JTD** | `new WithFAuBTBEarlyJTD` 或 `new WithFAuBTBEarlyUpdate(jal = true, brTarget = true, brDir = true)` | F | T | T | T | F | F3 覆盖时写直接 JAL + BR 静态目标 + F3 BR 方向覆盖 | `faubtb-JTD.bit` |
 | **F2+JTD** | `new WithFAuBTBEarlyUpdate(f2 = true, jal = true, brTarget = true, brDir = true)` | T | T | T | T | F | F2 覆盖（直接目标+BIM 方向）+ F3 覆盖（JAL+BR 目标+TAGE/Loop 方向） | `faubtb-f2-jtd.bit` |
@@ -87,25 +89,44 @@ class FAuBTBF2FpgaConfig extends Config(
   new ExistingFpgaConfig
 )
 
-// 4. F3 包级覆盖（JTD：JAL + BR 目标 + BR 方向）
+// 4. F2(Tgt+Dir) + F3(BR+JAL)（推荐稳定组合：F2 直接目标+BIM 方向 + F3 BR/JAL 静态目标）
+class FAuBTBF2JTFpgaConfig extends Config(
+  new boom.common.WithFAuBTBEarlyF2JT ++
+  new ExistingFpgaConfig
+)
+
+// 5. F3 包级覆盖（JTD：JAL + BR 目标 + BR 方向）
 class FAuBTBJTDFpgaConfig extends Config(
   new boom.common.WithFAuBTBEarlyJTD ++
   new ExistingFpgaConfig
 )
 
-// 5. F2 + F3 全开示例（无旁表）
+// 6. F2 + F3 全开示例（无旁表）
 class FAuBTBF2JTDFpgaConfig extends Config(
   new boom.common.WithFAuBTBEarlyUpdate(f2 = true, jal = true, brTarget = true, brDir = true) ++
   new ExistingFpgaConfig
 )
 ```
 
+### 为什么推荐 `F2(Tgt+Dir) + F3(BR+JAL)`（`WithFAuBTBEarlyF2JT`）
+
+- **F1（FAuBTB）与 F2（BIM/主 BTB）同属无历史、仅按 PC 索引的结构**：
+  - FAuBTB 为 16 路全相联（`nWays = 16`），以取指块索引 `s1_idx` 匹配 tag，每条静态指令保存 1 份 13-bit 目标偏移与 2-bit 方向计数器 `ctr`；
+  - BIM 为 2048 行直接映射（`SyncReadMem(2048, Vec(bankWidth, UInt(2.W)))`），仅按 `s0_idx` 索引，同一静态 PC 表项位置恒定；
+  - 主 BTB 为 128 组 2 路组相联（`nSets = 128, nWays = 2`），仅按 `s0_idx` 选组与匹配 tag，同一静态 PC 始终落入同一组与槽位（不考虑组内路替换），且 BR 与直接 JAL 目标为静态偏移。
+  - 因此 F2 覆盖时将主 BTB 直接目标与 BIM 方向写入 FAuBTB，在寻址粒度上完全匹配、状态稳定。
+- **F3 必须区分“静态目标”与“历史/上下文相关预测”**：
+  - TAGE 将 PC 与 6 档折叠全局历史（2/4/8/16/32/64 位）异或寻址，LOOP 依赖动态推测迭代计数 `s_cnt`，同一静态分支在不同上下文下方向不同，直接覆写无历史的 FAuBTB 易引起方向抖动；
+  - 间接跳转 JALR / RET 目标随寄存器值或调用点变化，写入单目标 FAuBTB 同样易产生多态目标抖动；
+  - 而 F3 预译码产生的 BR 与直接 JAL 目标仅由 PC 和指令编码静态决定，写入 FAuBTB 安全无抖动。
+- `WithFAuBTBEarlyF2JT` 仅吸收 **F2 的 PC 索引直接目标+BIM 方向** 与 **F3 的静态 BR/JAL 目标**，避免引入历史相关方向与多态间接目标抖动。
+
 ### 建议的实验对照维度
 
 为所有待测组分别用对应的 Scala Config 重新生成 Verilog，再走 Vivado 综合、实现并生成 bitstream，并随产物记录 **BOOM 提交号、板级 Config 名、Vivado 时序裕量（WNS/TNS）和目标时钟频率**：
 
 1. **`raw → B`**：单独量化“新版提交选路（消除同 PC 多表项）+ 当前表计数训练 + 越界保护”本身带来的 IPC 与面积/时序差异。
-2. **`B → F2 / T / JT / JTD / F2+BR / F2+JTD / ALL/0`**：在完全相同的主表结构下，干净剥离“包级前端重定向覆盖驱动提前更新”的净收益。
+2. **`B → F2 / T / F2+BR / F2+JT / JT / JTD / F2+JTD / ALL/0`**：在完全相同的主表结构下，干净剥离“包级前端重定向覆盖驱动提前更新”的净收益（重点对照 `F2 → F2+BR → F2+JT` 验证补齐 F3 静态 JAL 目标的增量）。
 3. **`raw → 各实验组`**：评估端到端相对原始 `wpc_dev` 的总收益。
 4. **`ALL/0 → ALL/2 → ALL/4`（或 `T → BR/4`）**：固定写入源后，评估旁表保护与容量的收益。
 

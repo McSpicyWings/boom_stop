@@ -805,6 +805,7 @@ class BoomFrontendModule(outer: BoomFrontend) extends LazyModuleImp(outer)
       }
       dstVec(pb).valid   := src.valid && f3_br_mask(globalSlot)
       dstVec(pb).h2p_idx := src.h2p_idx
+      dstVec(pb).gen     := src.gen
       dstVec(pb).slot    := src.slot
       dstVec(pb).taken   := f3_redirects(globalSlot)
     }

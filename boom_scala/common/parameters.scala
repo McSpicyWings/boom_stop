@@ -67,7 +67,7 @@ case class BoomCoreParams(
   h2pUsePath: Boolean = false,
   h2pPathLength: Int = 32,
   h2pLocalLength: Int = 16,
-  h2pSlhqEntries: Int = 8,
+  h2pSlhqEntries: Int = 16,
   h2pSuppressTage: Boolean = true,
   h2pSuppressOnly: Boolean = false,
   branchPredictor: Function2[BranchPredictionBankResponse, Parameters, Tuple2[Seq[BranchPredictorBank], BranchPredictionBankResponse]] = ((resp_in: BranchPredictionBankResponse, p: Parameters) => (Nil, resp_in)),

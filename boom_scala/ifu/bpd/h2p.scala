@@ -19,6 +19,7 @@ class H2PSlhqFetchInfo(implicit p: Parameters) extends BoomBundle()(p)
   val entriesPerBank = (h2pEntries / nBanks) max 4
   val valid   = Bool()
   val h2p_idx = UInt(log2Ceil(entriesPerBank).W)
+  val gen     = UInt(4.W)
   val slot    = UInt(log2Ceil(bankWidth).W)
   val taken   = Bool()
 }
@@ -57,9 +58,17 @@ class H2PSlhqRedirect(implicit p: Parameters) extends BoomBundle()(p)
 }
 
 /**
- * Commit-time global heavy-hitter concentration monitor (Part 1 verification mode).
+ * Commit-time bank-partitioned dynamic heavy-hitter coverage monitor (Part 1 verification mode).
  * Runs at BranchPredictor top level with ZERO effect on predictions.
- * Outputs 12 exact event counts mapped to E36-E47:
+ *
+ * Statistical scope:
+ *   Tracks dynamic K-entry (K = 8, 16, 32, partitioned as K/nBanks per physical bank to match
+ *   H2PBranchPredictorBank's banked capacity) Misra-Gries decay-on-miss tables with periodic
+ *   halving every 4096 BR mispredictions. This measures dynamic working-set coverage, eviction
+ *   churn, and TAGE allocation pressure of a K-entry hardware table (NOT whole-program static
+ *   offline Top-K histogram).
+ *
+ * Outputs 12 exact event counts mapped to E36-E47 (BOOM v3: E50-E61):
  *   0: top8_misp        (E36)   6: top16_evict          (E42)
  *   1: top16_misp       (E37)   7: top32_evict          (E43)
  *   2: top32_misp       (E38)   8: top16_tage_alloc_att (E44)
@@ -108,57 +117,72 @@ class H2PConcentrationMonitor(implicit p: Parameters) extends BoomModule()(p)
   when (s1_is_misp_br) { decayCtr := decayCtr + 1.U }
 
   def buildTable(nEntries: Int): (Bool, UInt, Bool) = {
-    val tbl = RegInit(VecInit(Seq.fill(nEntries)(0.U.asTypeOf(new HHEntry))))
+    val perBank = nEntries / nBanks
+    require(perBank >= 2 && perBank * nBanks == nEntries)
 
-    val execHits = VecInit((0 until nEntries).map { e =>
-      val hitA = tbl(e).valid && (tbl(e).bankPc === pcA) && brMaskA(tbl(e).slot)
-      val hitB = hasB && tbl(e).valid && (tbl(e).bankPc === pcB) && brMaskB(tbl(e).slot)
-      hitA || hitB
-    })
-    val execCount = Mux(s1_commit, PopCount(execHits.asUInt), 0.U(4.W))
+    val bankA    = if (nBanks == 2) pcA(0) else 0.U(1.W)
+    val bankB    = if (nBanks == 2) pcB(0) else 0.U(1.W)
+    val mispBank = if (nBanks == 2) mispBankPc(0) else 0.U(1.W)
 
-    val mispHitOh = VecInit((0 until nEntries).map { e =>
-      tbl(e).valid && (tbl(e).bankPc === mispBankPc) && (tbl(e).slot === mispSlot)
-    })
-    val mispHit    = s1_is_misp_br && mispHitOh.asUInt.orR
-    val mispHitIdx = PriorityEncoder(mispHitOh)
+    val bankResults = (0 until nBanks).map { b =>
+      val tbl = RegInit(VecInit(Seq.fill(perBank)(0.U.asTypeOf(new HHEntry))))
 
-    val emptyOh = VecInit((0 until nEntries).map { e => !tbl(e).valid || (tbl(e).cnt === 0.U) })
-    val hasEmpty = emptyOh.asUInt.orR
-    val emptyIdx = PriorityEncoder(emptyOh)
+      val execHits = VecInit((0 until perBank).map { e =>
+        val hitA = tbl(e).valid && (bankA === b.U) && (tbl(e).bankPc === pcA) && brMaskA(tbl(e).slot)
+        val hitB = hasB && tbl(e).valid && (bankB === b.U) && (tbl(e).bankPc === pcB) && brMaskB(tbl(e).slot)
+        hitA || hitB
+      })
+      val execCount = Mux(s1_commit, PopCount(execHits.asUInt), 0.U(4.W))
 
-    // Find minimum-count entry for Misra-Gries decay-on-miss.
-    val minPair = (0 until nEntries).map(e => (tbl(e).cnt, e.U(log2Ceil(nEntries).W))).reduce { (a, b) =>
-      val aSmaller = a._1 <= b._1
-      (Mux(aSmaller, a._1, b._1), Mux(aSmaller, a._2, b._2))
-    }
-    val minIdx = minPair._2
+      val mispForBank = s1_is_misp_br && (if (nBanks == 1) true.B else (mispBank === b.U))
+      val mispHitOh = VecInit((0 until perBank).map { e =>
+        tbl(e).valid && (tbl(e).bankPc === mispBankPc) && (tbl(e).slot === mispSlot)
+      })
+      val mispHit    = mispForBank && mispHitOh.asUInt.orR
+      val mispHitIdx = PriorityEncoder(mispHitOh)
 
-    val evicted = WireInit(false.B)
+      val emptyOh = VecInit((0 until perBank).map { e => !tbl(e).valid || (tbl(e).cnt === 0.U) })
+      val hasEmpty = emptyOh.asUInt.orR
+      val emptyIdx = PriorityEncoder(emptyOh)
 
-    when (doDecay) {
-      for (e <- 0 until nEntries) {
-        tbl(e).cnt := tbl(e).cnt >> 1
+      // Find minimum-count entry for Misra-Gries decay-on-miss.
+      val minPair = (0 until perBank).map(e => (tbl(e).cnt, e.U(log2Ceil(perBank).W))).reduce { (a, bPair) =>
+        val aSmaller = a._1 <= bPair._1
+        (Mux(aSmaller, a._1, bPair._1), Mux(aSmaller, a._2, bPair._2))
       }
-    }
+      val minIdx = minPair._2
 
-    when (s1_is_misp_br) {
-      when (mispHit) {
-        val baseCnt = Mux(doDecay, tbl(mispHitIdx).cnt >> 1, tbl(mispHitIdx).cnt)
-        tbl(mispHitIdx).cnt := Mux(baseCnt === 0xffff.U, 0xffff.U, baseCnt + 1.U)
-      }.elsewhen (hasEmpty) {
-        evicted := tbl(emptyIdx).valid
-        tbl(emptyIdx).valid  := true.B
-        tbl(emptyIdx).bankPc := mispBankPc
-        tbl(emptyIdx).slot   := mispSlot
-        tbl(emptyIdx).cnt    := 1.U
-      }.otherwise {
-        val baseMin = Mux(doDecay, tbl(minIdx).cnt >> 1, tbl(minIdx).cnt)
-        tbl(minIdx).cnt := Mux(baseMin === 0.U, 0.U, baseMin - 1.U)
+      val evicted = WireInit(false.B)
+
+      when (doDecay) {
+        for (e <- 0 until perBank) {
+          tbl(e).cnt := tbl(e).cnt >> 1
+        }
       }
+
+      when (mispForBank) {
+        when (mispHit) {
+          val baseCnt = Mux(doDecay, tbl(mispHitIdx).cnt >> 1, tbl(mispHitIdx).cnt)
+          tbl(mispHitIdx).cnt := Mux(baseCnt === 0xffff.U, 0xffff.U, baseCnt + 1.U)
+        }.elsewhen (hasEmpty) {
+          evicted := tbl(emptyIdx).valid
+          tbl(emptyIdx).valid  := true.B
+          tbl(emptyIdx).bankPc := mispBankPc
+          tbl(emptyIdx).slot   := mispSlot
+          tbl(emptyIdx).cnt    := 1.U
+        }.otherwise {
+          val baseMin = Mux(doDecay, tbl(minIdx).cnt >> 1, tbl(minIdx).cnt)
+          tbl(minIdx).cnt := Mux(baseMin === 0.U, 0.U, baseMin - 1.U)
+        }
+      }
+
+      (mispHit, execCount(3, 0), evicted)
     }
 
-    (mispHit, execCount(3, 0), evicted)
+    val totalMisp  = bankResults.map(_._1).reduce(_ || _)
+    val totalExec  = bankResults.map(_._2).reduce(_ + _)
+    val totalEvict = bankResults.map(_._3).reduce(_ || _)
+    (totalMisp, totalExec, totalEvict)
   }
 
   val (misp8,  exec8,  _)       = buildTable(8)
@@ -210,6 +234,8 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   val rowIdxBits    = 5
   val rowsPerEntry  = 1 << rowIdxBits
   val totalRows     = entriesPerBank * rowsPerEntry
+  val addrBits      = log2Ceil(totalRows)
+  require(h2pIdxSz + rowIdxBits == addrBits)
 
   val globalLens = if (h2pUseGlobal) Seq(4, 12, 28, 64).map(l => min(l, globalHistoryLength)) else Nil
   val localLens  = if (h2pUseLocal)  Seq(4, 8, 12, 16).map(l => min(l, h2pLocalLength)) else Nil
@@ -218,8 +244,9 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   val trainTheta = (2 * nTables + 6).S
 
   def foldBits(bits: UInt, len: Int, outWidth: Int): UInt = {
+    val res = Wire(UInt(outWidth.W))
     if (len <= outWidth) {
-      bits(len - 1, 0).pad(outWidth)
+      res := bits(len - 1, 0).pad(outWidth)
     } else {
       val nChunks = (len + outWidth - 1) / outWidth
       val chunks = (0 until nChunks).map { c =>
@@ -227,8 +254,16 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
         val hi = min(lo + outWidth, len) - 1
         bits(hi, lo).pad(outWidth)
       }
-      chunks.reduce(_ ^ _)
+      res := chunks.reduce(_ ^ _)
     }
+    require(res.getWidth == outWidth)
+    res
+  }
+
+  def makeAddr(entryIdx: UInt, rowHash: UInt): UInt = {
+    val a = Cat(entryIdx(h2pIdxSz - 1, 0), rowHash(rowIdxBits - 1, 0))
+    require(a.getWidth == addrBits)
+    a
   }
 
   def satWeight(w: SInt, taken: Bool): SInt = {
@@ -268,6 +303,7 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
     val hit       = Bool()
     val hit_idx   = UInt(h2pIdxSz.W)
     val hit_slot  = UInt(slotSz.W)
+    val gen       = UInt(genBits.W)
     val pred      = Bool()
     val base_pred = Bool()
     val resident  = Bool()
@@ -279,6 +315,7 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
     val valid   = Bool()
     val ftq_idx = UInt(log2Ceil(ftqSz).W)
     val h2p_idx = UInt(h2pIdxSz.W)
+    val gen     = UInt(genBits.W)
     val slot    = UInt(slotSz.W)
     val taken   = Bool()
   }
@@ -304,29 +341,35 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
 
   // Synchronous reset sweep for weight tables
   val doing_reset = RegInit(usePerceptron.B && (nTables > 0).B)
-  val reset_idx   = RegInit(0.U(log2Ceil(totalRows).W))
+  val reset_idx   = RegInit(0.U(addrBits.W))
   when (doing_reset) {
     reset_idx := reset_idx + 1.U
     when (reset_idx === (totalRows - 1).U) { doing_reset := false.B }
   }
 
+  // Non-blocking 32-cycle background scrubber when a cache entry reaches max generation (15).
+  // gen = 0 is reserved exclusively for cleared/invalid rows, so stale weights can never be
+  // resurrected after generation wraparound.
+  val clear_active = RegInit(false.B)
+  val clear_entry  = RegInit(0.U(h2pIdxSz.W))
+  val clear_row    = RegInit(0.U(rowIdxBits.W))
+
   val weightTables = Seq.fill(nTables)(SyncReadMem(totalRows, UInt((genBits + weightBits).W)))
   val mems = (0 until nTables).map(t => (f"h2p_wtable$t", totalRows, genBits + weightBits))
 
-  // Helper: compute chunk row indices for all enabled feature tables
+  // Helper: compute chunk row indices for all enabled feature tables (strictly rowIdxBits wide)
   def computeTableHashes(ghist: UInt, lhist: UInt, phr: UInt): Seq[UInt] = {
-    val gHashes = globalLens.zipWithIndex.map { case (len, idx) =>
-      val base = foldBits(ghist, len, rowIdxBits)
-      base ^ (idx.U(rowIdxBits.W) << 1)
+    val rowMask = (1 << rowIdxBits) - 1
+    def makeHash(bits: UInt, len: Int, salt: Int): UInt = {
+      val base = foldBits(bits, len, rowIdxBits)
+      val h = Wire(UInt(rowIdxBits.W))
+      h := base ^ (salt & rowMask).U(rowIdxBits.W)
+      require(h.getWidth == rowIdxBits)
+      h
     }
-    val lHashes = localLens.zipWithIndex.map { case (len, idx) =>
-      val base = foldBits(lhist, len, rowIdxBits)
-      base ^ ((idx + 1).U(rowIdxBits.W))
-    }
-    val pHashes = pathLens.zipWithIndex.map { case (len, idx) =>
-      val base = foldBits(phr, len, rowIdxBits)
-      base ^ ((idx + 2).U(rowIdxBits.W))
-    }
+    val gHashes = globalLens.zipWithIndex.map { case (len, idx) => makeHash(ghist, len, idx << 1) }
+    val lHashes = localLens.zipWithIndex.map  { case (len, idx) => makeHash(lhist, len, idx + 1) }
+    val pHashes = pathLens.zipWithIndex.map   { case (len, idx) => makeHash(phr,   len, idx + 2) }
     gHashes ++ lHashes ++ pHashes
   }
 
@@ -335,12 +378,19 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   //-------------------------------------------------------------
   val s1_req_tag = s1_idx(tagSz - 1, 0)
   val s1_hit_oh = VecInit((0 until entriesPerBank).map { e =>
-    cache(e).valid && (cache(e).tag === s1_req_tag) && s1_mask(cache(e).slot)
+    cache(e).valid && !(clear_active && (clear_entry === e.U)) &&
+      (cache(e).tag === s1_req_tag) && s1_mask(cache(e).slot)
+  })
+  val s1_res_hit_oh = VecInit((0 until entriesPerBank).map { e =>
+    s1_hit_oh(e) && cache(e).resident
   })
   val s1_hit      = !doing_reset && s1_valid && s1_hit_oh.asUInt.orR
-  val s1_hit_idx  = PriorityEncoder(s1_hit_oh)
+  val s1_hit_idx  = Mux(s1_res_hit_oh.asUInt.orR, PriorityEncoder(s1_res_hit_oh), PriorityEncoder(s1_hit_oh))
   val s1_hit_ent  = cache(s1_hit_idx)
   val s1_hit_slot = s1_hit_ent.slot
+
+  // Pre-compute SLHQ same-cycle enqueue acceptance (also reused below in SLHQ maintenance)
+  val slhqEnqAccept = WireInit(false.B)
 
   val s1_slhq_hit = WireInit(false.B)
   val s1_lhist = if (h2pUseLocal) {
@@ -348,14 +398,22 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
     if (h2pLocalSpeculative) {
       val q = slhq.get
       val h = slhqHead.get
+      val enq = io.h2p_slhq_enq.get
       var cur = base
       var anyHit = false.B
       for (off <- 0 until h2pSlhqEntries) {
         val idx = (h + off.U)(log2Ceil(h2pSlhqEntries) - 1, 0)
-        val matched = q(idx).valid && (q(idx).h2p_idx === s1_hit_idx)
+        val matched = q(idx).valid && (q(idx).h2p_idx === s1_hit_idx) && (q(idx).gen === s1_hit_ent.gen)
         cur = Mux(matched, Cat(cur(h2pLocalLength - 2, 0), q(idx).taken), cur)
         anyHit = anyHit || matched
       }
+      // 0-cycle bypass for an H2P instance enqueueing into SLHQ on this same cycle
+      val enqMatched = slhqEnqAccept &&
+        (enq.bits.info.h2p_idx === s1_hit_idx) &&
+        (enq.bits.info.gen === s1_hit_ent.gen)
+      cur = Mux(enqMatched, Cat(cur(h2pLocalLength - 2, 0), enq.bits.info.taken), cur)
+      anyHit = anyHit || enqMatched
+
       s1_slhq_hit := s1_hit && anyHit
       cur
     } else {
@@ -368,7 +426,7 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   val s1_phr = io.f1_phr.getOrElse(0.U(1.W))
   val s1_hashes = computeTableHashes(io.f1_ghist, s1_lhist, s1_phr)
   val s2_raw_weights = weightTables.zip(s1_hashes).map { case (mem, hash) =>
-    val addr = Cat(s1_hit_idx, hash)
+    val addr = makeAddr(s1_hit_idx, hash)
     mem.read(addr, s1_hit).asTypeOf(new WeightWord)
   }
 
@@ -404,6 +462,7 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   val s3_hit_idx  = RegNext(s2_hit_idx)
   val s3_hit_slot = RegNext(s2_hit_slot)
   val s3_resident = RegNext(s2_resident, false.B)
+  val s3_gen      = RegNext(s2_gen)
   val s3_pred     = RegNext(s2_pred, false.B)
   val s3_train    = RegNext(s2_train, false.B)
   val s3_lhist    = s2_lhist.map(RegNext(_))
@@ -420,6 +479,7 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   f3_meta_wire.hit       := s3_hit
   f3_meta_wire.hit_idx   := s3_hit_idx
   f3_meta_wire.hit_slot  := s3_hit_slot
+  f3_meta_wire.gen       := s3_gen
   f3_meta_wire.pred      := s3_pred
   f3_meta_wire.base_pred := s3_base_pred
   f3_meta_wire.resident  := s3_resident
@@ -430,6 +490,7 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   io.h2p_f3_slhq.foreach { out =>
     out.valid   := s3_hit
     out.h2p_idx := s3_hit_idx
+    out.gen     := s3_gen
     out.slot    := s3_hit_slot
     out.taken   := io.resp.f3(s3_hit_slot).taken
   }
@@ -443,7 +504,7 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   val s0_u_lhist  = s0_u_meta.lhist.getOrElse(0.U(1.W))
   val s0_u_phr    = s0_update.bits.phr.getOrElse(0.U(1.W))
   val s0_u_hashes = computeTableHashes(s0_update.bits.ghist, s0_u_lhist, s0_u_phr)
-  val s0_u_addrs  = s0_u_hashes.map(h => Cat(s0_u_meta.hit_idx, h))
+  val s0_u_addrs  = s0_u_hashes.map(h => makeAddr(s0_u_meta.hit_idx, h))
 
   val s1_rmw_raw = weightTables.zip(s0_u_addrs).map { case (mem, addr) =>
     mem.read(addr, usePerceptron.B && s0_u_commit && s0_u_meta.hit).asTypeOf(new WeightWord)
@@ -452,9 +513,16 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   // Commit-time local history update & SLHQ maintenance (atomic handoff at s0_update!)
   val perf_slhq_squash = WireInit(false.B)
   val slhqInUse = VecInit((0 until entriesPerBank).map { e =>
-    slhq.map { q =>
-      VecInit((0 until h2pSlhqEntries).map(j => q(j).valid && q(j).h2p_idx === e.U)).asUInt.orR
+    val inQueue = slhq.map { q =>
+      VecInit((0 until h2pSlhqEntries).map(j => q(j).valid && (q(j).h2p_idx === e.U))).asUInt.orR
     }.getOrElse(false.B)
+    val inEnq = io.h2p_slhq_enq.map { enq =>
+      enq.valid && enq.bits.info.valid && (enq.bits.info.h2p_idx === e.U)
+    }.getOrElse(false.B)
+    val inPipe = if (h2pLocalSpeculative) {
+      (s2_hit && (s2_hit_idx === e.U)) || (s3_hit && (s3_hit_idx === e.U))
+    } else false.B
+    inQueue || inEnq || inPipe
   })
 
   if (h2pUseLocal) {
@@ -552,10 +620,16 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
         head := headAfterPop
       }
       val qFull = q(tail).valid && !(doPop && (head === tail))
-      when (enq.valid && enq.bits.info.valid && !qFull) {
+      val enqEnt = cache(enq.bits.info.h2p_idx)
+      val enqIdentityOk = enqEnt.valid && (enqEnt.gen === enq.bits.info.gen) &&
+        !(clear_active && (clear_entry === enq.bits.info.h2p_idx))
+      val doEnq = enq.valid && enq.bits.info.valid && !qFull && enqIdentityOk
+      slhqEnqAccept := doEnq
+      when (doEnq) {
         q(tail).valid   := true.B
         q(tail).ftq_idx := enq.bits.ftq_idx
         q(tail).h2p_idx := enq.bits.info.h2p_idx
+        q(tail).gen     := enq.bits.info.gen
         q(tail).slot    := enq.bits.info.slot
         q(tail).taken   := enq.bits.info.taken
         tail := WrapInc(tail, h2pSlhqEntries)
@@ -573,12 +647,13 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
 
   // 1-entry write-bypass per weight table for back-to-back commit to the same row.
   val wb_valid = RegInit(false.B)
-  val wb_addrs = Reg(Vec(nTables max 1, UInt(log2Ceil(totalRows).W)))
+  val wb_addrs = Reg(Vec(nTables max 1, UInt(addrBits.W)))
   val wb_words = Reg(Vec(nTables max 1, new WeightWord))
 
   val s1_u_ent = cache(s1_u_meta.hit_idx)
   val s1_u_pred_matched = s1_u_commit && s1_u_meta.hit &&
-    s1_u_ent.valid && (s1_u_ent.tag === s1_u_tag) &&
+    s1_u_ent.valid && (s1_u_ent.gen === s1_u_meta.gen) &&
+    (s1_u_ent.tag === s1_u_tag) &&
     (s1_u_ent.slot === s1_u_meta.hit_slot) &&
     s1_update.bits.br_mask(s1_u_meta.hit_slot)
 
@@ -591,7 +666,18 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   val s1_u_do_train     = usePerceptron.B && !doing_reset && s1_u_pred_matched &&
     (!s1_u_perc_correct || s1_u_meta.train)
 
-  // Write weight tables (reset sweep or commit perceptron update)
+  val do_scrub_step = usePerceptron.B && (nTables > 0).B && !doing_reset && clear_active && !s1_u_do_train
+  val scrub_addr    = makeAddr(clear_entry, clear_row)
+  when (do_scrub_step) {
+    when (clear_row === (rowsPerEntry - 1).U) {
+      clear_active := false.B
+      clear_row    := 0.U
+    }.otherwise {
+      clear_row    := clear_row + 1.U
+    }
+  }
+
+  // Write weight tables (reset sweep, generation-wraparound scrub, or commit perceptron update)
   wb_valid := s1_u_do_train
   for (t <- 0 until nTables) {
     val bypassHit = wb_valid && (wb_addrs(t) === s1_u_addrs(t))
@@ -608,6 +694,9 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
       weightTables(t).write(s1_u_addrs(t), nextWord.asUInt)
       wb_addrs(t) := s1_u_addrs(t)
       wb_words(t) := nextWord
+    }.elsewhen (do_scrub_step) {
+      val zeroWord = 0.U((genBits + weightBits).W)
+      weightTables(t).write(scrub_addr, zeroWord)
     }
   }
 
@@ -677,7 +766,7 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   when (s1_is_misp_br) {
     when (s1_cache_misp_hit) {
       val curScore = Mux(doDecay, cache(s1_cache_misp_idx).misp_score >> 1, cache(s1_cache_misp_idx).misp_score)
-      cache(s1_cache_misp_idx).misp_score := Mux(curScore === 255.U, 255.U, curScore + 4.U)
+      cache(s1_cache_misp_idx).misp_score := Mux(curScore >= 251.U, 255.U, curScore + 4.U)
     }.otherwise {
       // Lookup/update 2-way HIT
       val setEntries = hitTable(hitSetIdx)
@@ -693,13 +782,19 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
 
         // Promote from HIT into H2P Cache once misp_cnt reaches threshold (>= 4)
         when (nextCnt >= 4.U) {
-          val emptyOh = VecInit((0 until entriesPerBank).map(e => !cache(e).valid && !slhqInUse(e)))
-          val nonResOh = VecInit((0 until entriesPerBank).map(e => cache(e).valid && !cache(e).resident && !slhqInUse(e)))
-          val freeOh = VecInit((0 until entriesPerBank).map(e => !slhqInUse(e)))
+          val maxGen = ((1 << genBits) - 1).U(genBits.W)
+          val entryBusy = VecInit((0 until entriesPerBank).map { e =>
+            val scrubbing = clear_active && (clear_entry === e.U)
+            val blockedWrap = usePerceptron.B && (nTables > 0).B && clear_active && (cache(e).gen === maxGen)
+            slhqInUse(e) || scrubbing || blockedWrap
+          })
+          val emptyOh  = VecInit((0 until entriesPerBank).map(e => !cache(e).valid && !entryBusy(e)))
+          val nonResOh = VecInit((0 until entriesPerBank).map(e => cache(e).valid && !cache(e).resident && !entryBusy(e)))
+          val freeOh   = VecInit((0 until entriesPerBank).map(e => !entryBusy(e)))
 
           val victimPair = (0 until entriesPerBank).map { e =>
-            // Prefer non-resident, lower misp_score, and not currently referenced by SLHQ
-            val prio = Cat(slhqInUse(e), cache(e).valid, cache(e).resident, cache(e).misp_score)
+            // Prefer non-busy, empty, non-resident, lower misp_score
+            val prio = Cat(entryBusy(e), cache(e).valid, cache(e).resident, cache(e).misp_score)
             (prio, e.U(h2pIdxSz.W))
           }.reduce { (a, b) =>
             val aSmaller = a._1 <= b._1
@@ -710,18 +805,35 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
             (freeOh.asUInt.orR && (cache(victimIdx).misp_score < 8.U))
 
           when (canAlloc) {
-            cache(victimIdx).valid      := true.B
-            cache(victimIdx).tag        := s1_u_tag
-            cache(victimIdx).slot       := s1_misp_slot
-            cache(victimIdx).resident   := h2pSuppressOnly.B
-            cache(victimIdx).gen        := cache(victimIdx).gen + 1.U
-            cache(victimIdx).h2h_ctr    := 0.S
-            cache(victimIdx).misp_score := 8.U
-            cache(victimIdx).bias       := 0.S
-            commitLhist.foreach(lht => lht(victimIdx) := 0.U)
-            hitTable(hitSetIdx)(hitWay).valid    := false.B
-            hitTable(hitSetIdx)(hitWay).misp_cnt := 0.U
-            perf_promote_hit_to_cache := true.B
+            val needScrub = usePerceptron.B && (nTables > 0).B && (cache(victimIdx).gen === maxGen)
+            when (needScrub) {
+              // Scrub all 32 SRAM rows of victimIdx to gen=0, w=0 before reusing gen=1.
+              // Keep HIT entry intact so the next misprediction allocates cleanly into victimIdx.
+              cache(victimIdx).valid      := false.B
+              cache(victimIdx).resident   := false.B
+              cache(victimIdx).gen        := 0.U
+              cache(victimIdx).h2h_ctr    := 0.S
+              cache(victimIdx).misp_score := 0.U
+              cache(victimIdx).bias       := 0.S
+              commitLhist.foreach(lht => lht(victimIdx) := 0.U)
+              clear_active                := true.B
+              clear_entry                 := victimIdx
+              clear_row                   := 0.U
+            }.otherwise {
+              val nextGen = Mux(cache(victimIdx).gen === maxGen, 1.U(genBits.W), cache(victimIdx).gen + 1.U)
+              cache(victimIdx).valid      := true.B
+              cache(victimIdx).tag        := s1_u_tag
+              cache(victimIdx).slot       := s1_misp_slot
+              cache(victimIdx).resident   := h2pSuppressOnly.B
+              cache(victimIdx).gen        := nextGen
+              cache(victimIdx).h2h_ctr    := 0.S
+              cache(victimIdx).misp_score := 8.U
+              cache(victimIdx).bias       := 0.S
+              commitLhist.foreach(lht => lht(victimIdx) := 0.U)
+              hitTable(hitSetIdx)(hitWay).valid    := false.B
+              hitTable(hitSetIdx)(hitWay).misp_cnt := 0.U
+              perf_promote_hit_to_cache := true.B
+            }
           }
         }
       }.otherwise {
@@ -738,13 +850,25 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   //-------------------------------------------------------------
   // TAGE Update Suppression Signal (aligned to s1_update!)
   //-------------------------------------------------------------
-  val s1_resident_slot_mask = VecInit((0 until bankWidth).map { w =>
+  // When perceptron is enabled, suppress TAGE ONLY for the exact slot served as Resident during
+  // this dynamic prediction (s1_u_meta.hit && s1_u_meta.resident), so a second Resident branch
+  // in the same bank that was not served by the perceptron still updates TAGE normally.
+  // In suppressOnly ablation mode (no perceptron override), suppress all Resident cache entries.
+  val s1_cache_res_slot_mask = VecInit((0 until bankWidth).map { w =>
     VecInit((0 until entriesPerBank).map { e =>
       cache(e).valid && cache(e).resident && (cache(e).tag === s1_u_tag) && (cache(e).slot === w.U)
     }).asUInt.orR
   }).asUInt
 
-  io.suppress_tage_out := Mux(h2pSuppressTage.B && s1_u_commit, s1_resident_slot_mask, 0.U(bankWidth.W))
+  val s1_served_res_mask = if (usePerceptron) {
+    Mux(s1_u_commit && s1_u_meta.hit && s1_u_meta.resident && s1_update.bits.br_mask(s1_u_meta.hit_slot),
+      UIntToOH(s1_u_meta.hit_slot, bankWidth),
+      0.U(bankWidth.W))
+  } else {
+    Mux(s1_u_commit, s1_cache_res_slot_mask & s1_update.bits.br_mask, 0.U(bankWidth.W))
+  }
+
+  io.suppress_tage_out := Mux(h2pSuppressTage.B && s1_u_commit, s1_served_res_mask, 0.U(bankWidth.W))
 
   //-------------------------------------------------------------
   // Diagnostic Counters (E36-E47)
@@ -752,15 +876,12 @@ class H2PBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends Br
   val s1_com_hit_br = VecInit((0 until entriesPerBank).map { e =>
     s1_u_commit && cache(e).valid && (cache(e).tag === s1_u_tag) && s1_update.bits.br_mask(cache(e).slot)
   }).asUInt
-  val s1_com_res_br = VecInit((0 until entriesPerBank).map { e =>
-    s1_u_commit && cache(e).valid && cache(e).resident && (cache(e).tag === s1_u_tag) && s1_update.bits.br_mask(cache(e).slot)
-  }).asUInt
-  val s1_misp_res = s1_is_misp_br && s1_resident_slot_mask(s1_misp_slot)
+  val s1_misp_res = s1_is_misp_br && s1_served_res_mask(s1_misp_slot)
   val s1_suppress_br_cnt = PopCount(io.suppress_tage_out & s1_update.bits.br_mask)
   val s1_suppress_alloc  = s1_is_misp_br && io.suppress_tage_out(s1_misp_slot)
 
   io.perf.h2p_cnts(0)  := PopCount(s1_com_hit_br)
-  io.perf.h2p_cnts(1)  := PopCount(s1_com_res_br)
+  io.perf.h2p_cnts(1)  := PopCount(s1_served_res_mask)
   io.perf.h2p_cnts(2)  := s1_misp_res.asUInt
   io.perf.h2p_cnts(3)  := (usePerceptron.B && s1_u_pred_matched && s1_u_perc_correct && !s1_u_base_correct).asUInt
   io.perf.h2p_cnts(4)  := (usePerceptron.B && s1_u_pred_matched && !s1_u_perc_correct && s1_u_base_correct).asUInt

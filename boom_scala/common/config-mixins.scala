@@ -39,6 +39,9 @@ class WithH2PPredictor(
   useLocal: Boolean = false,
   localSpeculative: Boolean = true,
   usePath: Boolean = false,
+  pathLength: Int = 32,
+  localLength: Int = 16,
+  slhqEntries: Int = 16,
   suppressTage: Boolean = true,
   suppressOnly: Boolean = false
 ) extends Config((site, here, up) => {
@@ -51,6 +54,9 @@ class WithH2PPredictor(
       h2pUseLocal = useLocal,
       h2pLocalSpeculative = localSpeculative,
       h2pUsePath = usePath,
+      h2pPathLength = pathLength,
+      h2pLocalLength = localLength,
+      h2pSlhqEntries = slhqEntries,
       h2pSuppressTage = suppressTage,
       h2pSuppressOnly = suppressOnly,
       bpdMaxMetaLength = tp.tileParams.core.bpdMaxMetaLength max 160

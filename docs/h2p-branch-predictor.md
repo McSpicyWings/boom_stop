@@ -11,33 +11,44 @@
 
 ## 一、核心硬件微架构
 
-### 1. 阶段一：H2P 集中度监控器（`H2PConcentrationMonitor`）
-- 位于 `BranchPredictor` 顶层（跨 bank 全局统计），仅监听 commit 级 `io.update` 以及 `tage_alloc_attempt` / `tage_alloc_fail`，**对预测路径零干扰**。
-- 内部维护三张独立的 **Misra-Gries 衰减重击者表**：`Top-8`、`Top-16`、`Top-32`（每项记录 `(bankPc, slot, cnt)`；每累计 4096 次 commit 分支误预测执行一次全表计数右移衰减，自动跟踪程序阶段切换）。
+### 1. 阶段一：H2P 动态跟踪覆盖监控器（`H2PConcentrationMonitor`）
+- 位于 `BranchPredictor` 顶层，仅监听 commit 级 `io.update` 以及 `tage_alloc_attempt` / `tage_alloc_fail`，**对预测路径零干扰**。
+- **统计口径说明（重要）**：
+  - 内部维护三张**按物理 bank 分区**的 **Misra-Gries 衰减重击者表**：总容量 `8`（双 bank 下每 bank 4 项）、`16`（每 bank 8 项，与 `WithH2PAll` 容量 1:1 对齐）、`32`（每 bank 16 项，与 `WithH2PAll32` 容量 1:1 对齐）；单 bank 配置（如 `MediumBoom`）下则为 `8 / 16 / 32`。每累计 4096 次 commit 分支误预测执行一次全表计数右移衰减。
+  - 该监控器度量的是**“容量为 K（按 bank 分区）的动态硬件 H2P 表在实际运行中的实时覆盖率、工作集换出抖动（`evict`）以及对应的 TAGE 分配压力占比”**，**并非全程序离线静态 PC 误预测直方图的 Top-K 集中度**（例如 32 个 PC 依次串行各误预测 1 万次时，动态 16 项表覆盖率接近 100%，而全程序静态 Top-16 为 50%）。若论文需同时给出全程序静态 Top-K 分布，应配合离线 PC 采样直方图相互印证。
 - 精确输出 12 路事件到 `E36–E47`（详见第四节）。
 
 ### 2. 阶段二：H2P Table + Hashed Chunked Perceptron（`H2PBranchPredictorBank`）
 - 作为 `ComposedBranchPredictorBank` 中挂在 `Loop/TAGE` 之后的最后一级 bank 组件自动启用（`enableH2PPredictor = true` 时生效）。
 - **两级识别与竞争接管状态机**：
   - **Commit 侧 HIT 过滤表**：每 bank `16 sets × 2 ways`（32 项，2-way 组相联），记录高频误预测 PC；当 `misp_cnt >= 4` 时晋升到前端 H2P Cache。
-  - **前端 H2P Cache**：默认全局 16 项（双 bank 下每 bank 8 项，`WithH2PAll32` 为全局 32 项 / 每 bank 16 项），寄存器全相联实现，F1 单周期 CAM 命中。
+  - **前端 H2P Cache**：默认全局 16 项（双 bank 下每 bank 8 项，`WithH2PAll32` 为全局 32 项 / 每 bank 16 项），寄存器全相联实现，F1 单周期 CAM 命中；若同一 bank 同包命中多个表项，F1 优先选择 `Resident` 表项（避免低编号 `Trial` 项饿死高编号 `Resident` 项）。
   - **Trial → Resident 竞争晋升与降级**：新晋升表项处于 `Trial` 状态，后台静默训练感知机但不接管预测；每当感知机预测正确而 TAGE 错时 `h2h_ctr += 2`，反之 `-= 2`。达到 `h2h_ctr >= +4` 晋升为 `Resident`（F3 接管预测并屏蔽 TAGE 更新/分配）；若之后模式失效跌至 `h2h_ctr <= -4` 自动降级回 `Trial` 交还 TAGE。
-  - **周期衰减与热项保护**：每 2048 个含分支 commit 包对 `misp_cnt` / `misp_score` 右移衰减；Resident 项在救回 TAGE 误预测时提升 `misp_score` 并维持活跃下限，避免被冷门误预测挤出。
+  - **周期衰减与热项保护**：每 2048 个含分支 commit 包对 `misp_cnt` / `misp_score` 右移衰减；`misp_score` 加分采用严格饱和算术（`>= 251` 饱和到 `255`，无回绕）；Resident 项在救回 TAGE 误预测时提升 `misp_score` 并维持活跃下限。
 - **Hashed Chunked Perceptron 与时序流水**：
-  - 每启用一类历史源分配 **4 张权重表**，每张表为 `(entriesPerBank × 32 rows) × 10 bit`（`4-bit generation tag + 6-bit signed weight`）的 `SyncReadMem`，替换表项时仅递增 4-bit `gen` 即可实现 $O(1)$ 懒清零。
-  - **F1**：H2P Cache CAM 查表 + 拼装局部历史（含 SLHQ 0 周期旁路）+ 发起权重 SRAM 读。
+  - 每启用一类历史源分配 **4 张权重表**，每张表为 `(entriesPerBank × 32 rows) × 10 bit`（`4-bit generation tag + 6-bit signed weight`）的 `SyncReadMem`。`gen = 0` 严格保留给已清零/无效行，活跃表项使用 `gen = 1..15`；正常替换仅递增 `gen` 实现 $O(1)$ 懒清零，当某槽位 `gen` 到达 `15` 再次被替换时，自动触发非阻塞 32 周期后台清零（写回 `gen = 0, w = 0`，仅占用非训练周期），杜绝世代回绕导致旧 PC 权重复活。
+  - **F1**：H2P Cache CAM 查表 + 拼装局部历史（含 SLHQ 队列及本拍入队 0 周期旁路）+ 发起严格 `h2pIdxSz + 5` 位宽的权重 SRAM 读。
   - **F2**：接收权重 SRAM 输出 + 浅层有符号加法树求和（最多 12 表 + bias）+ 寄存器锁存 `s3_pred` 与 `s3_train`。
   - **F3**：仅做 **1 级 2:1 Mux**（当 `s3_resident` 为真时覆写 `resp_in.f3(slot).taken`），不增加 F3 关键路径延迟。
-  - **Commit 更新（`s0_update → s1_update`）**：两拍 RMW 权重更新 + 1 项写旁路寄存器；仅在误预测或置信度低于训练阈值 `|sum| < theta` 时更新权重。
-- **三类历史源与 SLHQ 推测局部历史机制**：
-  - **Global History (`G`)**：4 张折叠全局历史表，历史长度 `[6, 14, 30, 62]`（复用 BOOM 现有 `f1_ghist`）。
+  - **Commit 更新（`s0_update → s1_update`）**：两拍 RMW 权重更新 + 同位宽 1 项写旁路寄存器；仅在误预测或置信度低于训练阈值 `|sum| < theta` 时更新权重。
+- **三类历史源与 SLHQ 推测局部历史机制（含精确性边界说明）**：
+  - **Global History (`G`)**：4 张折叠全局历史表，历史长度 `[4, 12, 28, 64]`（复用 BOOM 现有 `f1_ghist`）。
   - **Path History (`P`)**：在 `GlobalHistory` 中可选携带 `32-bit PHR`（每次 taken CFI 左移 2 bit 并异或 CFI PC 签名），随 FTQ 自动保存和精确回滚；4 张折叠路径表，历史长度 `[6, 12, 20, 32]`。
   - **Local History (`L`)**：仅针对前端 H2P Cache 内的 8/16 个热项维护 `16-bit` 局部历史（4 张表，长度 `[4, 8, 12, 16]`），提供两种严格对照模式：
     - `localSpeculative = false`（**Commit-only LHT**）：仅在 commit 时移位，无推测修复。
-    - `localSpeculative = true`（**SLHQ 推测局部历史队列**）：在每 bank 增加 8 项 FIFO（仅记录入队 FTQ 的 H2P 分支的 `ftq_idx, h2p_idx, slot, taken`）；F1 查表时按序扫描 SLHQ 将 in-flight 推测方向 0 周期旁路到 `commitLhist`；Commit（`s0_update`）原子出队并移位 `commitLhist`；分支误预测/重导向时按 `ftqDist(bpd_ptr_d1, ftq_idx)` 1 周期精确回滚，彻底规避“更老的非 H2P 分支误预测冲刷更年轻 H2P 项”的错位风险。
+    - `localSpeculative = true`（**SLHQ 推测局部历史队列**）：默认每 bank **16 项** FIFO（可通过 `slhqEntries` 配置），每项携带 `(ftq_idx, h2p_idx, gen, slot, taken)`；F1 查表时按 `h2p_idx + gen` 双重匹配扫描 SLHQ 并将**本拍正在入队 FTQ 的项**一并 0 周期旁路到 `commitLhist`；Commit（`s0_update`）原子出队并移位 `commitLhist`；重导向时按 `ftqDist(bpd_ptr_d1, ftq_idx)` 1 周期精确回滚；表项替换同时保护 SLHQ 队列、本拍入队及 F2/F3 在途引用，且入队时校验 `cache(h2p_idx).gen === info.gen`，彻底防止跨 PC 局部历史污染。
+    - **SLHQ 精确性边界**：SLHQ 追踪的是**“已入队 FTQ（含本拍入队）且未发生队满丢弃的在途 H2P 实例”**；对于尚处于前端 F1→F4 流水线（1~3 拍内背靠背取指、尚未入队 FTQ）的实例不做前端前递，且若单 bank 在途 H2P 超过 `slhqEntries`（默认 16 项）时停止入队而不阻塞取指。因此 `WithH2PLocalSpec` vs `WithH2PLocalCommit` 衡量的是 **FTQ 级推测局部历史** 相对 **Commit 级滞后局部历史** 的收益。
 - **TAGE 更新屏蔽（`h2pSuppressTage`）**：
-  - 当 `s1_update` 提交的分支在 H2P Cache 中处于 `Resident` 状态时，通过 `suppress_tage_out` 屏蔽 `TageBranchPredictorBank` 对该分支的 provider 更新、mispredict 分配及 `u` 清零，并同步门控 `tage_alloc_attempt`（同时记入 `h2p_suppress_br` / `h2p_suppress_alloc` 计数器）。
-  - 在 `WithH2PSuppressOnly` 模式下，表项进入 H2P Cache 即直接置 `resident = true`（不实例化感知机 SRAM），用于单独隔离“屏蔽 H2P 污染 TAGE”这一机制的纯收益。
+  - 启用感知机（`!h2pSuppressOnly`）时，仅对**该动态取指包中实际由感知机以 Resident 身份接管预测的那一个槽位**（`s1_u_meta.hit && s1_u_meta.resident`）屏蔽 `TageBranchPredictorBank` 的 provider 更新、mispredict 分配及 `u` 清零，并同步门控 `tage_alloc_attempt`——若同 bank 存在第二个 Resident 分支未被 F1 选中接管，则该分支继续由 TAGE 预测并正常更新 TAGE，保证“接管、训练、屏蔽”范围严格一致。
+  - 在 `WithH2PSuppressOnly` 消融模式下，表项进入 H2P Cache 即置 `resident = true`（不实例化感知机 SRAM），屏蔽本 bank 所有 Resident 表项对 TAGE 的写操作。
+
+### 3. 当前初步版本（v1）相对完整 Bullseye 论文的已知简化
+在分析实验数据时，应按当前实际硬件行为解释结果：
+- **接管与置信度**：`h2h_ctr >= 4`（净胜 2 次）即晋升为 Resident，Resident 阶段直接覆写 TAGE，未叠加当前预测输出幅值 `|sum|` 的置信度门控。
+- **历史源融合**：启用的 G/L/P 权重统一累加求和，未设置按分支独立选择的 Local / Global 竞争选择器。
+- **HIT 识别条件**：按绝对误预测次数阈值（`misp_cnt >= 4` + 周期衰减）触发晋升，未统计每个 PC 的执行次数与误预测率分母。
+- **PHR 构造与范围**：当前 PHR 仅混合 taken CFI 的 PC 签名（不含 target 地址），且仅馈入 H2P 感知机，未修改 TAGE 索引。
+- **SLHQ 与 metadata**：SLHQ 为每 bank 16 项，启用 H2P 预测器时 `bpdMaxMetaLength` 自动提升至 `>= 160`（用于随 FTQ 携带 `H2PMeta` 含可选 16-bit 局部历史）。
 
 ---
 
@@ -105,7 +116,7 @@ class CustomH2PConfig extends Config(
     localSpeculative = true,
     usePath          = false,
     localLength      = 16,
-    slhqEntries      = 8,
+    slhqEntries      = 16,
     suppressTage     = true
   ) ++
   new LargeBoomConfig
@@ -175,14 +186,19 @@ cd /root/project/boom_stop/log_process/read_counter
 
 ## 五、Verilator 验证记录
 
-- **Scala 编译与 RTL 综合（`make verilog`）**：全部 13 组配置（Baseline、`WithH2PMonitor`、全部 10 组 `WithH2P*` on `LargeBoomV3Config`，以及单 bank `WithH2PAll_MediumBoomV3Config`）均零错误生成 Verilog。
-- **RTL 单元测试（`H2PUnitTest`）**：在 Verilator 下逐拍验证 `H2PConcentrationMonitor`、HIT→H2P Cache 晋升、SLHQ 0 周期旁路与更老包重导向精确回滚、感知机训练、Trial→Resident 晋升、F3 接管覆写、TAGE 更新屏蔽及 Resident→Trial 降级全部通过。
+- **Scala 编译与 RTL 综合（`make verilog`）**：全部配置（Baseline、`WithH2PMonitor`、全部 10 组 `WithH2P*` on `LargeBoomV3Config` 及单 bank `WithH2PAll_MediumBoomV3Config`）均零错误生成 Verilog，且已核验生成的 `H2PBranchPredictorBank.sv` 中所有权重表读/写与写旁路地址均为完整 `h2pIdxSz + 5` 位宽（无高位截断）。
+- **模块级 Verilator 单元测试（`H2PUnitTest` + `H2PRegressionTest`）**：逐拍验证通过：
+  - `H2PConcentrationMonitor` 按 bank 分区跟踪、换出计数与 TAGE 分配压力联动；
+  - Global 权重表在 H2P Cache 槽位 `0` 与 `4` 间的完全隔离及写旁路命中；
+  - 同 bank 双 Resident 分支仅屏蔽实际接管槽位、未接管 Resident 分支继续正常更新 TAGE；
+  - SLHQ 同拍入队 0 周期旁路、替换保护、更老包重导向精确回滚以及迟到旧世代 `gen` 入队拒绝；
+  - `misp_score` 252→255 严格饱和无回绕、4-bit `gen` 满 15 触发非阻塞 32 拍后台清零。
 - **全核 Verilator 端到端实测**（通过 `rv64ui-p-beq/jal/jalr`、`rv64uc-p-rvc`、`workload.riscv` 及含 3 路随机噪声分支 + 1 路 11 步局部周期 H2P 分支的 `h2p_bench.riscv`，所有配置退休指令数 `16566` 与校验和 `6596462484250847284` 100% 一致）：
 
 | 配置 | `h2p_bench` Cycles | IPC | `b2_misp` | `tage_alloc_att` | 关键 `E50–E61` 观测 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `LargeBoomV3Config` (Baseline) | 15,555 | 1.065 | 746 | 746 | `tage_alloc_t0..t5` 之和 = 746 |
-| `WithH2PMonitor_LargeBoomV3Config` | **15,555** | **1.065** | **746** | **746** | 与 Baseline 逐周期一致；`top8/16/32_misp = 547 / 732 / 735`，`top16_att = 732` |
+| `WithH2PMonitor_LargeBoomV3Config` (banked) | **15,555** | **1.065** | **746** | **746** | 与 Baseline 逐周期一致；`top8/16/32_misp = 683 / 735 / 735`，`top16_att = 735` |
 | `WithH2PLocalCommit_LargeBoomV3Config` | 14,682 | 1.128 (+5.9%) | 669 (-77) | 291 | `suppress_alloc=378`（`291+378=669`），`slhq_hit=0` |
-| `WithH2PLocalSpec_LargeBoomV3Config` | **13,288** | **1.247 (+17.1%)** | **519 (-227)** | 287 | `suppress_alloc=232`（`287+232=519`），`slhq_hit=3979`，`slhq_squash=925` |
-| `WithH2PAll_LargeBoomV3Config` | 14,607 | 1.134 (+6.5%) | 634 (-112) | 168 | `suppress_alloc=466`（`168+466=634`），`slhq_hit=4013`，`slhq_squash=1121` |
+| `WithH2PLocalSpec_LargeBoomV3Config` | 13,288 | 1.247 (+17.1%) | 519 (-227) | 287 | `suppress_alloc=232`（`287+232=519`），`slhq_hit=3979`，`slhq_squash=925` |
+| `WithH2PAll_LargeBoomV3Config` (修复后) | **13,261** | **1.249 (+17.3%)** | **517 (-229)** | 335 | `suppress_alloc=182`（`335+182=517`），`slhq_hit=4031`，`slhq_squash=910` |

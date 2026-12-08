@@ -129,6 +129,9 @@ class FetchTargetQueue(implicit p: Parameters) extends BoomModule
     val ras_update_idx = Output(UInt(log2Ceil(nRasEntries).W))
     val ras_update_pc  = Output(UInt(vaddrBitsExtended.W))
 
+    val h2p_bpd_ptr_d1 = if (h2pLocalSpeculative) Some(Output(UInt(idx_sz.W))) else None
+    val h2p_redir_cfi  = if (h2pLocalSpeculative) Some(Output(new H2PRedirectCfi)) else None
+
   })
   val bpd_ptr    = RegInit(0.U(idx_sz.W))
   val deq_ptr    = RegInit(0.U(idx_sz.W))
@@ -297,6 +300,7 @@ class FetchTargetQueue(implicit p: Parameters) extends BoomModule
     io.bpdupdate.bits.ghist      := bpd_ghist
     io.bpdupdate.bits.lhist      := bpd_lhist
     io.bpdupdate.bits.meta       := bpd_meta
+    io.bpdupdate.bits.ftq_idx.foreach(_ := RegNext(bpd_idx))
 
     first_empty := false.B
   }
@@ -310,13 +314,22 @@ class FetchTargetQueue(implicit p: Parameters) extends BoomModule
   val redirect_idx = io.redirect.bits
   val redirect_entry = ram(redirect_idx)
   val redirect_new_entry = WireInit(redirect_entry)
+  val redir_new_cfi_idx = (io.brupdate.b2.uop.pc_lob ^
+    Mux(redirect_entry.start_bank === 1.U, 1.U << log2Ceil(bankBytes), 0.U))(log2Ceil(fetchWidth), 1)
+
+  io.h2p_bpd_ptr_d1.foreach(_ := RegNext(bpd_ptr, 0.U))
+  io.h2p_redir_cfi.foreach { c =>
+    c.mispredict := io.brupdate.b2.mispredict
+    c.taken      := io.brupdate.b2.taken
+    c.start_bank := redirect_entry.start_bank
+    c.cfi_idx    := redir_new_cfi_idx
+  }
 
   when (io.redirect.valid) {
     enq_ptr    := WrapInc(io.redirect.bits, num_entries)
 
     when (io.brupdate.b2.mispredict) {
-    val new_cfi_idx = (io.brupdate.b2.uop.pc_lob ^
-      Mux(redirect_entry.start_bank === 1.U, 1.U << log2Ceil(bankBytes), 0.U))(log2Ceil(fetchWidth), 1)
+      val new_cfi_idx = redir_new_cfi_idx
       redirect_new_entry.cfi_idx.valid    := true.B
       redirect_new_entry.cfi_idx.bits     := new_cfi_idx
       redirect_new_entry.cfi_mispredicted := true.B

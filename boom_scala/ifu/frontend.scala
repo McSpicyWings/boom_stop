@@ -56,6 +56,7 @@ class GlobalHistory(implicit p: Parameters) extends BoomBundle()(p)
   val new_saw_branch_taken     = Bool()
 
   val ras_idx = UInt(log2Ceil(nRasEntries).W)
+  val phr = if (h2pUsePath) Some(UInt(h2pPathLength.W)) else None
 
   def histories(bank: Int) = {
     if (nBanks == 1) {
@@ -73,9 +74,11 @@ class GlobalHistory(implicit p: Parameters) extends BoomBundle()(p)
   }
 
   def ===(other: GlobalHistory): Bool = {
+    val phr_eq = (phr zip other.phr).map { case (a, b) => a === b }.headOption.getOrElse(true.B)
     ((old_history === other.old_history) &&
      (new_saw_branch_not_taken === other.new_saw_branch_not_taken) &&
-     (new_saw_branch_taken === other.new_saw_branch_taken)
+     (new_saw_branch_taken === other.new_saw_branch_taken) &&
+     phr_eq
     )
   }
   def =/=(other: GlobalHistory): Bool = !(this === other)
@@ -123,6 +126,13 @@ class GlobalHistory(implicit p: Parameters) extends BoomBundle()(p)
     }
     new_history.ras_idx := Mux(cfi_valid && cfi_is_call, WrapInc(ras_idx, nRasEntries),
                            Mux(cfi_valid && cfi_is_ret , WrapDec(ras_idx, nRasEntries), ras_idx))
+    for ((dst, src) <- new_history.phr zip phr) {
+      val do_phr_shift = cfi_valid && (cfi_taken || !cfi_is_br)
+      val cfi_pc = bankAlign(addr) + (cfi_idx_fixed << 1)
+      val cfi_sig = cfi_pc(7, 1) ^ cfi_pc(14, 8)
+      val shifted = (src << 2)(h2pPathLength - 1, 0) ^ cfi_sig
+      dst := Mux(do_phr_shift, shifted, src)
+    }
     new_history
   }
 
@@ -242,6 +252,7 @@ class FetchBundle(implicit p: Parameters) extends BoomBundle
 
 
   val bpd_meta      = Vec(nBanks, UInt())
+  val h2p_slhq      = if (h2pLocalSpeculative) Some(Vec(nBanks, new H2PSlhqFetchInfo)) else None
 
   // Source of the prediction from this bundle
   val pred_src = Vec(fetchWidth, UInt(CommitPredictionSource.width.W))
@@ -783,6 +794,21 @@ class BoomFrontendModule(outer: BoomFrontend) extends LazyModuleImp(outer)
   f3_fetch_bundle.ghist    := f3.io.deq.bits.ghist
   f3_fetch_bundle.lhist    := f3_bpd_resp.io.deq.bits.lhist
   f3_fetch_bundle.bpd_meta := f3_bpd_resp.io.deq.bits.meta
+  for ((dstVec, srcVec) <- f3_fetch_bundle.h2p_slhq zip f3_bpd_resp.io.deq.bits.h2p_slhq) {
+    val startBank = bank(f3_fetch_bundle.pc)
+    for (pb <- 0 until nBanks) {
+      val src = srcVec(pb)
+      val globalSlot = if (nBanks == 1) {
+        src.slot
+      } else {
+        Cat(startBank =/= pb.U, src.slot)
+      }
+      dstVec(pb).valid   := src.valid && f3_br_mask(globalSlot)
+      dstVec(pb).h2p_idx := src.h2p_idx
+      dstVec(pb).slot    := src.slot
+      dstVec(pb).taken   := f3_redirects(globalSlot)
+    }
+  }
 
   f3_fetch_bundle.end_half.valid := bank_prev_is_half
   f3_fetch_bundle.end_half.bits  := bank_prev_half
@@ -958,6 +984,19 @@ class BoomFrontendModule(outer: BoomFrontend) extends LazyModuleImp(outer)
 
   ftq.io.enq.valid          := f4.io.deq.valid && fb.io.enq.ready && !f4_delay
   ftq.io.enq.bits           := f4.io.deq.bits
+
+  for (enq <- bpd.io.h2p_slhq_enq) {
+    enq.valid        := ftq.io.enq.fire() && !io.cpu.redirect_flush && !io.cpu.sfence.valid
+    enq.bits.ftq_idx := ftq.io.enq_idx
+    enq.bits.banks   := f4.io.deq.bits.h2p_slhq.get
+  }
+  for (redir <- bpd.io.h2p_slhq_redir) {
+    redir.flush_all        := io.cpu.sfence.valid
+    redir.redirect_valid   := !io.cpu.sfence.valid && io.cpu.redirect_val
+    redir.redirect_ftq_idx := io.cpu.redirect_ftq_idx
+    redir.bpd_ptr_d1       := ftq.io.h2p_bpd_ptr_d1.get
+    redir.cfi              := ftq.io.h2p_redir_cfi.get
+  }
 
   val bpd_update_arbiter = Module(new Arbiter(new BranchPredictionUpdate, 2))
   bpd_update_arbiter.io.in(0).valid := ftq.io.bpdupdate.valid

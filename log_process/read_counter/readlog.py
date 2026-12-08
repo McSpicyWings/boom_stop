@@ -216,6 +216,18 @@ def process_infos(eventinfos):
     for provider in ["no_provider"] + ["provider_t" + str(i) for i in range(5)]:
         failed = "tage_alloc_fail_" + provider
         ratio(failed, "tage_alloc_fail", failed + "_per_fail")
+    # H2P monitor concentration metrics (when decoded with eventlist.h2p_monitor)
+    for k in (8, 16, 32):
+        ratio(f"h2p_top{k}_misp", "com_misp_br", f"h2p_top{k}_misp_share")
+        ratio(f"h2p_top{k}_br", "com_is_br", f"h2p_top{k}_br_share")
+    for k in (16, 32):
+        ratio(f"h2p_top{k}_tage_alloc_att", "tage_alloc_attempt", f"h2p_top{k}_tage_alloc_att_share")
+        ratio(f"h2p_top{k}_tage_alloc_fail", "tage_alloc_fail", f"h2p_top{k}_tage_alloc_fail_share")
+    # H2P predictor diagnostic metrics (when decoded with eventlist.h2p_predictor)
+    ratio("h2p_hit_br", "com_is_br", "h2p_hit_br_share")
+    ratio("h2p_resident_br", "com_is_br", "h2p_resident_br_share")
+    ratio("h2p_misp_resident", "h2p_resident_br", "h2p_resident_misp_rate")
+    ratio("h2p_suppress_br", "com_is_br", "h2p_suppress_br_share")
     if all(name in by_name for name in ("exe_misp_br", "exe_misp_jalr", "insts")):
         eventinfos.append(cal_fraction(
             (by_name["exe_misp_br"] + by_name["exe_misp_jalr"]) * 1000,

@@ -23,6 +23,53 @@ import boom.lsu._
 // BOOM Config Fragments
 // ---------------------
 
+class WithH2PMonitor extends Config((site, here, up) => {
+  case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
+    case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(
+      enableH2PMonitor = true,
+      enableH2PPredictor = false
+    )))
+    case other => other
+  }
+})
+
+class WithH2PPredictor(
+  entries: Int = 16,
+  useGlobal: Boolean = false,
+  useLocal: Boolean = false,
+  localSpeculative: Boolean = true,
+  usePath: Boolean = false,
+  suppressTage: Boolean = true,
+  suppressOnly: Boolean = false
+) extends Config((site, here, up) => {
+  case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
+    case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(
+      enableH2PMonitor = false,
+      enableH2PPredictor = true,
+      h2pEntries = entries,
+      h2pUseGlobal = useGlobal,
+      h2pUseLocal = useLocal,
+      h2pLocalSpeculative = localSpeculative,
+      h2pUsePath = usePath,
+      h2pSuppressTage = suppressTage,
+      h2pSuppressOnly = suppressOnly,
+      bpdMaxMetaLength = tp.tileParams.core.bpdMaxMetaLength max 160
+    )))
+    case other => other
+  }
+})
+
+class WithH2PSuppressOnly  extends WithH2PPredictor(suppressOnly = true)
+class WithH2PGlobal        extends WithH2PPredictor(useGlobal = true)
+class WithH2PPath          extends WithH2PPredictor(usePath = true)
+class WithH2PLocalCommit   extends WithH2PPredictor(useLocal = true, localSpeculative = false)
+class WithH2PLocalSpec     extends WithH2PPredictor(useLocal = true, localSpeculative = true)
+class WithH2PGlobalPath    extends WithH2PPredictor(useGlobal = true, usePath = true)
+class WithH2PGlobalLocal   extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = true)
+class WithH2PAll           extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = true, usePath = true)
+class WithH2PAllNoSuppress extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = true, usePath = true, suppressTage = false)
+class WithH2PAll32         extends WithH2PPredictor(entries = 32, useGlobal = true, useLocal = true, localSpeculative = true, usePath = true)
+
 class WithBoomCommitLogPrintf extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
     case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(

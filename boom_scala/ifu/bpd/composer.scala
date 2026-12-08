@@ -11,10 +11,18 @@ import boom.common._
 import boom.util.{BoomCoreStringPrefix}
 
 
-class ComposedBranchPredictorBank(implicit p: Parameters) extends BranchPredictorBank()(p)
+class ComposedBranchPredictorBank(bankId: Int = 0)(implicit p: Parameters) extends BranchPredictorBank()(p)
 {
 
-  val (components, resp) = getBPDComponents(io.resp_in(0), p)
+  val (baseComponents, baseResp) = getBPDComponents(io.resp_in(0), p)
+  val h2pOpt = if (enableH2PPredictor) {
+    val h2p = Module(new H2PBranchPredictorBank(bankId)(p))
+    h2p.io := DontCare
+    h2p.io.resp_in(0) := baseResp
+    Some(h2p)
+  } else None
+  val components = baseComponents ++ h2pOpt.toSeq
+  val resp = h2pOpt.map(_.io.resp).getOrElse(baseResp)
   io.resp := resp
 
   // Track each slot independently through the aligned predictor stages.
@@ -52,7 +60,14 @@ class ComposedBranchPredictorBank(implicit p: Parameters) extends BranchPredicto
     c.io.f0_mask   := io.f0_mask
     c.io.f1_ghist  := io.f1_ghist
     c.io.f1_lhist  := io.f1_lhist
+    c.io.f1_phr.foreach(_ := io.f1_phr.get)
     c.io.f3_fire   := io.f3_fire
+    c.io.suppress_tage_update := (c match {
+      case _: TageBranchPredictorBank => h2pOpt.map(_.io.suppress_tage_out).getOrElse(0.U)
+      case _ => 0.U
+    })
+    c.io.h2p_slhq_enq.foreach(_ := io.h2p_slhq_enq.get)
+    c.io.h2p_slhq_redir.foreach(_ := io.h2p_slhq_redir.get)
     if (c.metaSz > 0) {
       metas = (metas << c.metaSz) | c.io.f3_meta(c.metaSz-1,0)
     }
@@ -60,6 +75,9 @@ class ComposedBranchPredictorBank(implicit p: Parameters) extends BranchPredicto
   }
   require(meta_sz < bpdMaxMetaLength)
   io.f3_meta := metas
+  io.h2p_f3_slhq.foreach { out =>
+    out := h2pOpt.map(_.io.h2p_f3_slhq.get).getOrElse(0.U.asTypeOf(out))
+  }
 
   //PerfCounterSupport: aggregate perf from all sub-predictor components
   io.perf.tage_any_hit       := components.map(_.io.perf.tage_any_hit).reduce(_|_)
@@ -88,6 +106,9 @@ class ComposedBranchPredictorBank(implicit p: Parameters) extends BranchPredicto
   io.perf.loop_override_misp := components.map(_.io.perf.loop_override_misp).reduce(_||_)
   io.perf.loop_pcnt_modified := components.map(_.io.perf.loop_pcnt_modified).reduce(_||_)
   io.perf.loop_conf_degraded := components.map(_.io.perf.loop_conf_degraded).reduce(_||_)
+  for (k <- 0 until 12) {
+    io.perf.h2p_cnts(k) := components.map(_.io.perf.h2p_cnts(k)).reduce(_ + _)
+  }
 
   var update_meta = io.update.bits.meta
   for (c <- components.reverse) {

@@ -58,6 +58,18 @@ case class BoomCoreParams(
 
   /* branch prediction */
   enableBranchPrediction: Boolean = true,
+  enableH2PMonitor: Boolean = false,
+  enableH2PPredictor: Boolean = false,
+  h2pEntries: Int = 16,
+  h2pUseGlobal: Boolean = false,
+  h2pUseLocal: Boolean = false,
+  h2pLocalSpeculative: Boolean = true,
+  h2pUsePath: Boolean = false,
+  h2pPathLength: Int = 32,
+  h2pLocalLength: Int = 16,
+  h2pSlhqEntries: Int = 8,
+  h2pSuppressTage: Boolean = true,
+  h2pSuppressOnly: Boolean = false,
   branchPredictor: Function2[BranchPredictionBankResponse, Parameters, Tuple2[Seq[BranchPredictorBank], BranchPredictionBankResponse]] = ((resp_in: BranchPredictionBankResponse, p: Parameters) => (Nil, resp_in)),
   globalHistoryLength: Int = 64,
   localHistoryLength: Int = 32,
@@ -106,6 +118,14 @@ case class BoomCoreParams(
   val haveFSDirty = true
   val pmpGranularity: Int = 4
   val instBits: Int = 16
+  require(!(enableH2PMonitor && enableH2PPredictor),
+    "H2P monitor mode and H2P predictor mode share E36-E47 and cannot be enabled simultaneously")
+  require(!enableH2PPredictor || h2pSuppressOnly || h2pUseGlobal || h2pUseLocal || h2pUsePath,
+    "H2P predictor requires suppressOnly or at least one history source (global, local, path)")
+  require(!enableH2PPredictor || (h2pEntries >= 4 && isPow2(h2pEntries)),
+    "h2pEntries must be a power of 2 >= 4")
+  require(isPow2(h2pSlhqEntries) && h2pSlhqEntries >= 2,
+    "h2pSlhqEntries must be a power of 2 >= 2")
   val lrscCycles: Int = 80 // worst case is 14 mispredicted branches + slop
   val retireWidth = decodeWidth
   val jumpInFrontend: Boolean = false // unused in boom
@@ -222,6 +242,18 @@ trait HasBoomCoreParameters extends freechips.rocketchip.tile.HasCoreParameters
 
   //************************************
   // Branch Prediction
+  val enableH2PMonitor = boomParams.enableH2PMonitor
+  val enableH2PPredictor = boomParams.enableH2PPredictor
+  val h2pEntries = boomParams.h2pEntries
+  val h2pUseGlobal = enableH2PPredictor && !boomParams.h2pSuppressOnly && boomParams.h2pUseGlobal
+  val h2pUseLocal = enableH2PPredictor && !boomParams.h2pSuppressOnly && boomParams.h2pUseLocal
+  val h2pLocalSpeculative = h2pUseLocal && boomParams.h2pLocalSpeculative
+  val h2pUsePath = enableH2PPredictor && !boomParams.h2pSuppressOnly && boomParams.h2pUsePath
+  val h2pPathLength = boomParams.h2pPathLength
+  val h2pLocalLength = boomParams.h2pLocalLength
+  val h2pSlhqEntries = boomParams.h2pSlhqEntries
+  val h2pSuppressTage = enableH2PPredictor && (boomParams.h2pSuppressTage || boomParams.h2pSuppressOnly)
+  val h2pSuppressOnly = enableH2PPredictor && boomParams.h2pSuppressOnly
   val globalHistoryLength = boomParams.globalHistoryLength
   val localHistoryLength = boomParams.localHistoryLength
   val localHistoryNSets = boomParams.localHistoryNSets

@@ -40,6 +40,7 @@ class BpdPerfBundle(implicit p: Parameters) extends BoomBundle()(p) {
   val loop_override_misp = Bool()
   val loop_pcnt_modified = Bool()
   val loop_conf_degraded = Bool()
+  val h2p_cnts           = Vec(12, UInt(4.W))
 }
 
 // A branch prediction for a single instruction
@@ -70,6 +71,7 @@ class BranchPredictionBundle(implicit p: Parameters) extends BoomBundle()(p)
   val preds = Vec(fetchWidth, new BranchPrediction)
   val meta = Output(Vec(nBanks, UInt(bpdMaxMetaLength.W)))
   val lhist = Output(Vec(nBanks, UInt(localHistoryLength.W)))
+  val h2p_slhq = if (h2pLocalSpeculative) Some(Output(Vec(nBanks, new H2PSlhqFetchInfo))) else None
 }
 
 
@@ -112,6 +114,7 @@ class BranchPredictionUpdate(implicit p: Parameters) extends BoomBundle()(p)
   val target        = UInt(vaddrBitsExtended.W)
 
   val meta          = Vec(nBanks, UInt(bpdMaxMetaLength.W))
+  val ftq_idx       = if (h2pLocalSpeculative) Some(UInt(log2Ceil(ftqSz).W)) else None
 }
 
 // A branch update to a single bank
@@ -139,10 +142,12 @@ class BranchPredictionBankUpdate(implicit p: Parameters) extends BoomBundle()(p)
 
   val ghist            = UInt(globalHistoryLength.W)
   val lhist            = UInt(localHistoryLength.W)
+  val phr              = if (h2pUsePath) Some(UInt(h2pPathLength.W)) else None
 
   val target           = UInt(vaddrBitsExtended.W)
 
   val meta             = UInt(bpdMaxMetaLength.W)
+  val ftq_idx          = if (h2pLocalSpeculative) Some(UInt(log2Ceil(ftqSz).W)) else None
 }
 
 class BranchPredictionRequest(implicit p: Parameters) extends BoomBundle()(p)
@@ -175,6 +180,7 @@ abstract class BranchPredictorBank(implicit p: Parameters) extends BoomModule()(
     // Local history not available until end of f1
     val f1_ghist = Input(UInt(globalHistoryLength.W))
     val f1_lhist = Input(UInt(localHistoryLength.W))
+    val f1_phr   = if (h2pUsePath) Some(Input(UInt(h2pPathLength.W))) else None
 
     val resp_in = Input(Vec(nInputs, new BranchPredictionBankResponse))
     val resp = Output(new BranchPredictionBankResponse)
@@ -186,11 +192,20 @@ abstract class BranchPredictorBank(implicit p: Parameters) extends BoomModule()(
 
     val update = Input(Valid(new BranchPredictionBankUpdate))
 
+    val suppress_tage_update = Input(UInt(bankWidth.W))
+    val suppress_tage_out    = Output(UInt(bankWidth.W))
+
+    val h2p_f3_slhq    = if (h2pLocalSpeculative) Some(Output(new H2PSlhqFetchInfo)) else None
+    val h2p_slhq_enq   = if (h2pLocalSpeculative) Some(Input(Valid(new H2PSlhqBankEnq))) else None
+    val h2p_slhq_redir = if (h2pLocalSpeculative) Some(Input(new H2PSlhqRedirect)) else None
+
     val perf = Output(new BpdPerfBundle)
   })
   io.resp := io.resp_in(0)
 
   io.f3_meta := 0.U
+  io.suppress_tage_out := 0.U
+  io.h2p_f3_slhq.foreach(x => x := 0.U.asTypeOf(x))
   io.perf := 0.U.asTypeOf(new BpdPerfBundle)
 
   val s0_idx       = fetchIdx(io.f0_pc)
@@ -244,6 +259,9 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
     // Update
     val update = Input(Valid(new BranchPredictionUpdate))
 
+    val h2p_slhq_enq   = if (h2pLocalSpeculative) Some(Input(Valid(new H2PSlhqEnq))) else None
+    val h2p_slhq_redir = if (h2pLocalSpeculative) Some(Input(new H2PSlhqRedirect)) else None
+
     val perf = Output(new BpdPerfBundle)
   })
 
@@ -251,7 +269,7 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
   val bpdStr = new StringBuilder
   bpdStr.append(BoomCoreStringPrefix("==Branch Predictor Memory Sizes==\n"))
   val banked_predictors = (0 until nBanks) map ( b => {
-    val m = Module(if (useBPD) new ComposedBranchPredictorBank else new NullBranchPredictorBank)
+    val m = Module(if (useBPD) new ComposedBranchPredictorBank(b) else new NullBranchPredictorBank)
     for ((n, d, w) <- m.mems) {
       bpdStr.append(BoomCoreStringPrefix(f"bank$b $n: $d x $w = ${d * w / 8}"))
       total_memsize = total_memsize + d * w / 8
@@ -260,6 +278,21 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
   })
   bpdStr.append(BoomCoreStringPrefix(f"Total bpd size: ${total_memsize / 1024} KB\n"))
   override def toString: String = bpdStr.toString
+
+  for (b <- 0 until nBanks) {
+    banked_predictors(b).io.suppress_tage_update := 0.U
+    for (p <- banked_predictors(b).io.f1_phr) {
+      p := RegNext(io.f0_req.bits.ghist.phr.get)
+    }
+    for (dst <- banked_predictors(b).io.h2p_slhq_enq; src <- io.h2p_slhq_enq) {
+      dst.valid        := src.valid
+      dst.bits.ftq_idx := src.bits.ftq_idx
+      dst.bits.info    := src.bits.banks(b)
+    }
+    for (dst <- banked_predictors(b).io.h2p_slhq_redir; src <- io.h2p_slhq_redir) {
+      dst := src
+    }
+  }
 
   val banked_lhist_providers = Seq.fill(nBanks) { Module(if (localHistoryNSets > 0) new LocalBranchPredictorBank else new NullLocalBranchPredictorBank) }
 
@@ -405,6 +438,13 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
   io.resp.f2.meta := DontCare
   io.resp.f1.lhist := DontCare
   io.resp.f2.lhist := DontCare
+  io.resp.f1.h2p_slhq.foreach(_ := DontCare)
+  io.resp.f2.h2p_slhq.foreach(_ := DontCare)
+  io.resp.f3.h2p_slhq.foreach { dst =>
+    for (b <- 0 until nBanks) {
+      dst(b) := banked_predictors(b).io.h2p_f3_slhq.get
+    }
+  }
 
 
   for (i <- 0 until nBanks) {
@@ -413,6 +453,8 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
 
     banked_predictors(i).io.update.bits.meta             := io.update.bits.meta(i)
     banked_predictors(i).io.update.bits.lhist            := io.update.bits.lhist(i)
+    banked_predictors(i).io.update.bits.phr.foreach(_ := io.update.bits.ghist.phr.get)
+    banked_predictors(i).io.update.bits.ftq_idx.foreach(_ := io.update.bits.ftq_idx.get)
     banked_predictors(i).io.update.bits.cfi_idx.bits     := io.update.bits.cfi_idx.bits
     banked_predictors(i).io.update.bits.cfi_taken        := io.update.bits.cfi_taken
     banked_predictors(i).io.update.bits.cfi_mispredicted := io.update.bits.cfi_mispredicted
@@ -532,6 +574,20 @@ class BranchPredictor(implicit p: Parameters) extends BoomModule()(p)
   io.perf.loop_override_misp := banked_predictors.map(_.io.perf.loop_override_misp).reduce(_||_)
   io.perf.loop_pcnt_modified := banked_predictors.map(_.io.perf.loop_pcnt_modified).reduce(_||_)
   io.perf.loop_conf_degraded := banked_predictors.map(_.io.perf.loop_conf_degraded).reduce(_||_)
+
+  if (enableH2PMonitor) {
+    val h2pMon = Module(new H2PConcentrationMonitor)
+    h2pMon.io.update             := io.update
+    h2pMon.io.tage_alloc_attempt := io.perf.tage_alloc_attempt
+    h2pMon.io.tage_alloc_fail    := io.perf.tage_alloc_fail
+    io.perf.h2p_cnts             := h2pMon.io.cnts
+  } else if (enableH2PPredictor) {
+    for (k <- 0 until 12) {
+      io.perf.h2p_cnts(k) := banked_predictors.map(_.io.perf.h2p_cnts(k)).reduce(_ + _)
+    }
+  } else {
+    io.perf.h2p_cnts := VecInit(Seq.fill(12)(0.U(4.W)))
+  }
 }
 
 class NullBranchPredictorBank(implicit p: Parameters) extends BranchPredictorBank()(p) {

@@ -296,7 +296,7 @@ class TageBranchPredictorBank(params: BoomTageParams = BoomTageParams())(implici
     val update_was_taken = (s1_update.bits.cfi_idx.valid &&
                             (s1_update.bits.cfi_idx.bits === w.U) &&
                             s1_update.bits.cfi_taken)
-    when (s1_update.bits.br_mask(w) && s1_update.valid && s1_update.bits.is_commit_update) {
+    when (s1_update.bits.br_mask(w) && s1_update.valid && s1_update.bits.is_commit_update && !io.suppress_tage_update(w)) {
       when (s1_update_meta.provider(w).valid) {
         val provider = s1_update_meta.provider(w).bits
 
@@ -314,7 +314,8 @@ class TageBranchPredictorBank(params: BoomTageParams = BoomTageParams())(implici
       }
     }
   }
-  when (s1_update.valid && s1_update.bits.is_commit_update && s1_update.bits.cfi_mispredicted && s1_update.bits.cfi_idx.valid) {
+  when (s1_update.valid && s1_update.bits.is_commit_update && s1_update.bits.cfi_mispredicted &&
+        s1_update.bits.cfi_idx.valid && !io.suppress_tage_update(s1_update.bits.cfi_idx.bits)) {
     val idx = s1_update.bits.cfi_idx.bits
     val allocate = s1_update_meta.allocate(idx)
     when (allocate.valid) {
@@ -365,7 +366,8 @@ class TageBranchPredictorBank(params: BoomTageParams = BoomTageParams())(implici
   io.perf.tage_provider_t5 := PopCount(VecInit((0 until bankWidth).map(w => f3_meta.provider(w).valid && f3_meta.provider(w).bits === 5.U)).asUInt)
 
   val tage_alloc_attempt = s1_update.valid && s1_update.bits.is_commit_update &&
-                           s1_update.bits.cfi_mispredicted && s1_update.bits.cfi_idx.valid
+                           s1_update.bits.cfi_mispredicted && s1_update.bits.cfi_idx.valid &&
+                           !io.suppress_tage_update(s1_update.bits.cfi_idx.bits)
   val tage_alloc_success = tage_alloc_attempt && s1_update_meta.allocate(s1_update.bits.cfi_idx.bits).valid
   val tage_alloc_fail    = tage_alloc_attempt && !s1_update_meta.allocate(s1_update.bits.cfi_idx.bits).valid
   io.perf.tage_alloc_attempt := tage_alloc_attempt

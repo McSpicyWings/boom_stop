@@ -594,19 +594,26 @@ class BoomCore(usingTrace: Boolean)(implicit p: Parameters) extends BoomModule
 	    event_counters.io.event_signals(31) :=  Mux(io.ifu.bpd_perf.tage_alloc_fail,    1.U, 0.U)             //tage alloc fail
 	    event_counters.io.event_signals(32) :=  io.ifu.bpd_perf.loop_override_cnt                             //loop high-conf override count
 	    event_counters.io.event_signals(34) :=  Mux(io.ifu.bpd_perf.loop_pcnt_modified, 1.U, 0.U)             //loop p_cnt modified
-    // Successful TAGE allocations by table index (shortest to longest history).
-    event_counters.io.event_signals(36) := Mux(io.ifu.bpd_perf.tage_alloc_t0, 1.U, 0.U)
-    event_counters.io.event_signals(37) := Mux(io.ifu.bpd_perf.tage_alloc_t1, 1.U, 0.U)
-    event_counters.io.event_signals(38) := Mux(io.ifu.bpd_perf.tage_alloc_t2, 1.U, 0.U)
-    event_counters.io.event_signals(39) := Mux(io.ifu.bpd_perf.tage_alloc_t3, 1.U, 0.U)
-    event_counters.io.event_signals(40) := Mux(io.ifu.bpd_perf.tage_alloc_t4, 1.U, 0.U)
-    event_counters.io.event_signals(41) := Mux(io.ifu.bpd_perf.tage_alloc_t5, 1.U, 0.U)
-    event_counters.io.event_signals(42) := Mux(io.ifu.bpd_perf.tage_alloc_fail_no_provider, 1.U, 0.U)
-    event_counters.io.event_signals(43) := Mux(io.ifu.bpd_perf.tage_alloc_fail_provider_t0, 1.U, 0.U)
-    event_counters.io.event_signals(44) := Mux(io.ifu.bpd_perf.tage_alloc_fail_provider_t1, 1.U, 0.U)
-    event_counters.io.event_signals(45) := Mux(io.ifu.bpd_perf.tage_alloc_fail_provider_t2, 1.U, 0.U)
-    event_counters.io.event_signals(46) := Mux(io.ifu.bpd_perf.tage_alloc_fail_provider_t3, 1.U, 0.U)
-    event_counters.io.event_signals(47) := Mux(io.ifu.bpd_perf.tage_alloc_fail_provider_t4, 1.U, 0.U)
+    if (enableH2PMonitor || enableH2PPredictor) {
+      // H2P concentration monitor (WithH2PMonitor) or H2P predictor diagnostics (WithH2PPredictor)
+      for (k <- 0 until 12) {
+        event_counters.io.event_signals(36 + k) := io.ifu.bpd_perf.h2p_cnts(k)
+      }
+    } else {
+      // Successful TAGE allocations by table index (shortest to longest history).
+      event_counters.io.event_signals(36) := Mux(io.ifu.bpd_perf.tage_alloc_t0, 1.U, 0.U)
+      event_counters.io.event_signals(37) := Mux(io.ifu.bpd_perf.tage_alloc_t1, 1.U, 0.U)
+      event_counters.io.event_signals(38) := Mux(io.ifu.bpd_perf.tage_alloc_t2, 1.U, 0.U)
+      event_counters.io.event_signals(39) := Mux(io.ifu.bpd_perf.tage_alloc_t3, 1.U, 0.U)
+      event_counters.io.event_signals(40) := Mux(io.ifu.bpd_perf.tage_alloc_t4, 1.U, 0.U)
+      event_counters.io.event_signals(41) := Mux(io.ifu.bpd_perf.tage_alloc_t5, 1.U, 0.U)
+      event_counters.io.event_signals(42) := Mux(io.ifu.bpd_perf.tage_alloc_fail_no_provider, 1.U, 0.U)
+      event_counters.io.event_signals(43) := Mux(io.ifu.bpd_perf.tage_alloc_fail_provider_t0, 1.U, 0.U)
+      event_counters.io.event_signals(44) := Mux(io.ifu.bpd_perf.tage_alloc_fail_provider_t1, 1.U, 0.U)
+      event_counters.io.event_signals(45) := Mux(io.ifu.bpd_perf.tage_alloc_fail_provider_t2, 1.U, 0.U)
+      event_counters.io.event_signals(46) := Mux(io.ifu.bpd_perf.tage_alloc_fail_provider_t3, 1.U, 0.U)
+      event_counters.io.event_signals(47) := Mux(io.ifu.bpd_perf.tage_alloc_fail_provider_t4, 1.U, 0.U)
+    }
 
     // 0: all instructions, 1: BR, 2: JUMP (JAL + JALR).
     for (kind <- 0 until 3; source <- 0 until CommitPredictionSource.count) {

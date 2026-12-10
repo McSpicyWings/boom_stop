@@ -67,17 +67,29 @@
 | 6 | `WithH2PLocalSpec` | `h2p_l_slhq` | **单历史源（方案）**：Local + SLHQ 推测修复 | ✗ | ✓ | ✓ | ✗ | ✓ | 16 | 30 KB (+2.5 KB) |
 | 7 | `WithH2PGlobalPath` | `h2p_gp` | **双历史源**：Global + Path | ✓ | ✗ | ✗ | ✓ | ✓ | 16 | 33 KB (+5.0 KB) |
 | 8 | `WithH2PGlobalLocal` | `h2p_gl` | **双历史源**：Global + Local(SLHQ) | ✓ | ✓ | ✓ | ✗ | ✓ | 16 | 33 KB (+5.0 KB) |
-| 9 | `WithH2PAll` | `h2p_all` | **完整版（16 项）**：Global + Local(SLHQ) + Path + 屏蔽 | ✓ | ✓ | ✓ | ✓ | ✓ | 16 | 35 KB (+7.5 KB) |
-| 10 | `WithH2PAllNoSuppress` | `h2p_all_nosup` | **消融 B**：完整版但关闭 TAGE 更新屏蔽 | ✓ | ✓ | ✓ | ✓ | ✗ | 16 | 35 KB (+7.5 KB) |
-| 11 | `WithH2PAll32` | `h2p_all32` | **容量消融**：完整版扩容至 32 个 H2P 表项 | ✓ | ✓ | ✓ | ✓ | ✓ | 32 | 43 KB (+15.0 KB) |
+| 9 | `WithH2PGlobalLocalCommit` | `h2p_gl_com` | **SLHQ 消融（GL）**：Global + Local(Commit-only) | ✓ | ✓ | ✗ | ✗ | ✓ | 16 | 33 KB (+5.0 KB) |
+| 10 | `WithH2PAll` | `h2p_all` | **完整版（16 项）**：Global + Local(SLHQ) + Path + 屏蔽 | ✓ | ✓ | ✓ | ✓ | ✓ | 16 | 35 KB (+7.5 KB) |
+| 11 | `WithH2PAllCommit` | `h2p_all_com` | **SLHQ 消融（All16）**：All(16) 改 Commit-only LHT | ✓ | ✓ | ✗ | ✓ | ✓ | 16 | 35 KB (+7.5 KB) |
+| 12 | `WithH2PAllNoSuppress` | `h2p_all_nosup` | **屏蔽消融**：完整版关闭 TAGE 屏蔽（SLHQ） | ✓ | ✓ | ✓ | ✓ | ✗ | 16 | 35 KB (+7.5 KB) |
+| 13 | `WithH2PAllNoSuppressCommit` | `h2p_all_nosup_com` | **SLHQ 消融（NoSup）**：NoSup 改 Commit-only LHT | ✓ | ✓ | ✗ | ✓ | ✗ | 16 | 35 KB (+7.5 KB) |
+| 14 | `WithH2PAll32` | `h2p_all32` | **容量消融（32 项）**：完整版 32 项（SLHQ） | ✓ | ✓ | ✓ | ✓ | ✓ | 32 | 43 KB (+15.0 KB) |
+| 15 | `WithH2PAll32Commit` | `h2p_all32_com` | **SLHQ 消融（All32）**：All(32) 改 Commit-only LHT | ✓ | ✓ | ✗ | ✓ | ✓ | 32 | 43 KB (+15.0 KB) |
+| 16 | `WithTAGELPlus8KB` | `tage_plus8k` | **等存储 TAGE 对照（~+7.5 KB）**：扩容 T1/T3/T4/T5 | - | - | - | - | - | - | 35 KB (+7.6 KB, 含 u 位 +8.9 KB) |
+| 17 | `WithTAGELPlus16KB` | `tage_plus16k` | **等存储 TAGE 对照（~+15 KB）**：全表 2× 且 T5 4× | - | - | - | - | - | - | 43 KB (+15.25 KB, 含 u 位 +17.75 KB) |
+
+> **等存储 TAGE 扩容表配置明细**（保持 6 张表、`bpdMaxMetaLength = 120` 与基线 `E0–E63` 计数器定义完全不变）：
+> - 基线 `WithTAGELBPD`：`Seq((128,2,7), (128,4,7), (256,8,8), (256,16,8), (128,32,9), (128,64,9))`（TAGE 12.0 KB / 含 u 位 14.0 KB，总 BPD 28 KB）
+> - `WithTAGELPlus8KB`：`Seq((128,2,7), (256,4,7), (256,8,8), (512,16,8), (256,32,9), (256,64,9))`（TAGE +7.6 KB / 含 u 位 +8.9 KB，总 BPD 35 KB，等存储对照 `h2p_all`）
+> - `WithTAGELPlus16KB`：`Seq((256,2,7), (256,4,7), (512,8,8), (512,16,8), (256,32,9), (512,64,9))`（TAGE +15.25 KB / 含 u 位 +17.75 KB，总 BPD 43 KB，等存储对照 `h2p_all32`）
 
 ### 推荐的控制变量实验对比组
 1. **论证动机（阶段一）**：跑 `h2p_mon` 对比 `base_tagel` → 确认 IPC 与 MPKI 完全一致，并提取全套 SPEC benchmark 的 `h2p_top{8,16,32}_misp_share`、`h2p_top{16,32}_tage_alloc_att_share`、`h2p_top{16,32}_evict`。
 2. **单历史源贡献拆解**：`base_tagel` vs `h2p_sup_only` vs `h2p_g` vs `h2p_p` vs `h2p_l_slhq`。
-3. **SLHQ 推测局部历史有效性证明（核心创新点对照）**：`h2p_l_com` vs `h2p_l_slhq`（严格控制变量，仅差 8 项 SLHQ）。
-4. **历史源融合增益**：`h2p_g` → `h2p_gp` / `h2p_gl` → `h2p_all`。
-5. **TAGE 屏蔽机制消融**：`h2p_all_nosup` vs `h2p_all`（以及 `base_tagel` vs `h2p_sup_only`），同时观察 `tage_alloc_attempt`、`tage_alloc_fail` 和整体 BR MPKI 变化。
-6. **H2P Cache 容量敏感度**：`h2p_all`（16 项）vs `h2p_all32`（32 项），结合 `h2p_mon` 测得的 Top-16 vs Top-32 集中度曲线互证。
+3. **SLHQ 全背景控制变量消融（5 对）**：`h2p_l_com` vs `h2p_l_slhq`、`h2p_gl_com` vs `h2p_gl`、`h2p_all_com` vs `h2p_all`、`h2p_all_nosup_com` vs `h2p_all_nosup`、`h2p_all32_com` vs `h2p_all32`（系统评估 SLHQ 在多历史源背景下的真实净收益与复杂度权衡）。
+4. **等存储公平对比（核心论文基准）**：`tage_plus8k` vs `h2p_all`（总 BPD 同为 35 KB）、`tage_plus16k` vs `h2p_all32`（总 BPD 同为 43 KB），检验相同存储预算下“直接扩 TAGE”与“H2P-Perceptron”的性能差异。
+5. **历史源融合增益**：`h2p_g` → `h2p_gp` / `h2p_gl` → `h2p_all`。
+6. **TAGE 屏蔽机制消融**：`h2p_all_nosup` vs `h2p_all`（以及 `base_tagel` vs `h2p_sup_only`），同时观察 `tage_alloc_attempt`、`tage_alloc_fail` 和整体 BR MPKI 变化。
+7. **H2P Cache 容量敏感度**：`h2p_all`（16 项）vs `h2p_all32`（32 项），结合 `h2p_mon` 测得的 Top-16 vs Top-32 集中度曲线互证。
 
 ---
 

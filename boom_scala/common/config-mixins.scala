@@ -70,11 +70,15 @@ class WithH2PGlobal        extends WithH2PPredictor(useGlobal = true)
 class WithH2PPath          extends WithH2PPredictor(usePath = true)
 class WithH2PLocalCommit   extends WithH2PPredictor(useLocal = true, localSpeculative = false)
 class WithH2PLocalSpec     extends WithH2PPredictor(useLocal = true, localSpeculative = true)
-class WithH2PGlobalPath    extends WithH2PPredictor(useGlobal = true, usePath = true)
-class WithH2PGlobalLocal   extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = true)
-class WithH2PAll           extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = true, usePath = true)
-class WithH2PAllNoSuppress extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = true, usePath = true, suppressTage = false)
-class WithH2PAll32         extends WithH2PPredictor(entries = 32, useGlobal = true, useLocal = true, localSpeculative = true, usePath = true)
+class WithH2PGlobalPath        extends WithH2PPredictor(useGlobal = true, usePath = true)
+class WithH2PGlobalLocal       extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = true)
+class WithH2PGlobalLocalCommit extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = false)
+class WithH2PAll               extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = true, usePath = true)
+class WithH2PAllCommit         extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = false, usePath = true)
+class WithH2PAllNoSuppress     extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = true, usePath = true, suppressTage = false)
+class WithH2PAllNoSuppressCommit extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = false, usePath = true, suppressTage = false)
+class WithH2PAll32             extends WithH2PPredictor(entries = 32, useGlobal = true, useLocal = true, localSpeculative = true, usePath = true)
+class WithH2PAll32Commit       extends WithH2PPredictor(entries = 32, useGlobal = true, useLocal = true, localSpeculative = false, usePath = true)
 
 class WithBoomCommitLogPrintf extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
@@ -502,6 +506,62 @@ class WithTAGELBPD extends Config((site, here, up) => {
     case other => other
   }
 })
+
+// Iso-storage TAGE-L baselines for fair SRAM comparison against WithH2PAll (+7.5KB) and WithH2PAll32 (+15KB).
+class WithTAGELCustom(tageParams: BoomTageParams) extends Config((site, here, up) => {
+  case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
+    case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(
+      enableH2PMonitor = false,
+      enableH2PPredictor = false,
+      bpdMaxMetaLength = 120,
+      globalHistoryLength = 64,
+      localHistoryLength = 1,
+      localHistoryNSets = 0,
+      branchPredictor = ((resp_in: BranchPredictionBankResponse, p: Parameters) => {
+        val loop = Module(new LoopBranchPredictorBank()(p))
+        val tage = Module(new TageBranchPredictorBank(tageParams)(p))
+        val btb  = Module(new BTBBranchPredictorBank()(p))
+        val bim  = Module(new BIMBranchPredictorBank()(p))
+        val ubtb = Module(new FAMicroBTBBranchPredictorBank()(p))
+        val preds = Seq(loop, tage, btb, ubtb, bim)
+        preds.map(_.io := DontCare)
+
+        ubtb.io.resp_in(0)  := resp_in
+        bim.io.resp_in(0)   := ubtb.io.resp
+        btb.io.resp_in(0)   := bim.io.resp
+        tage.io.resp_in(0)  := btb.io.resp
+        loop.io.resp_in(0)  := tage.io.resp
+
+        (preds, loop.io.resp)
+      })
+    )))
+    case other => other
+  }
+})
+
+// +7.6 KB reported TAGE table SRAM (+8.9 KB incl. hi/lo u-bits) vs baseline; iso-storage baseline for WithH2PAll (16 entries).
+class WithTAGELPlus8KB extends WithTAGELCustom(BoomTageParams(
+  tableInfo = Seq(
+    (128,  2, 7),
+    (256,  4, 7),
+    (256,  8, 8),
+    (512, 16, 8),
+    (256, 32, 9),
+    (256, 64, 9)
+  )
+))
+
+// +15.25 KB reported TAGE table SRAM (+17.75 KB incl. hi/lo u-bits) vs baseline; iso-storage baseline for WithH2PAll32 (32 entries).
+class WithTAGELPlus16KB extends WithTAGELCustom(BoomTageParams(
+  tableInfo = Seq(
+    (256,  2, 7),
+    (256,  4, 7),
+    (512,  8, 8),
+    (512, 16, 8),
+    (256, 32, 9),
+    (512, 64, 9)
+  )
+))
 
 class WithBoom2BPD extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {

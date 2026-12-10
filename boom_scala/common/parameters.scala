@@ -70,6 +70,12 @@ case class BoomCoreParams(
   h2pSlhqEntries: Int = 16,
   h2pSuppressTage: Boolean = true,
   h2pSuppressOnly: Boolean = false,
+  h2pHitPromoteThresh: Int = 4,
+  h2pResPromoteThresh: Int = 4,
+  h2pConfGate: Boolean = false,
+  h2pConfThresh: Int = 8,
+  h2pAdaptiveSel: Boolean = false,
+  h2pAdaptiveThresh: Int = 4,
   branchPredictor: Function2[BranchPredictionBankResponse, Parameters, Tuple2[Seq[BranchPredictorBank], BranchPredictionBankResponse]] = ((resp_in: BranchPredictionBankResponse, p: Parameters) => (Nil, resp_in)),
   globalHistoryLength: Int = 64,
   localHistoryLength: Int = 32,
@@ -126,6 +132,16 @@ case class BoomCoreParams(
     "h2pEntries must be a power of 2 >= 4")
   require(isPow2(h2pSlhqEntries) && h2pSlhqEntries >= 2,
     "h2pSlhqEntries must be a power of 2 >= 2")
+  require(!enableH2PPredictor || (h2pHitPromoteThresh >= 1 && h2pHitPromoteThresh <= 15),
+    "h2pHitPromoteThresh must be in [1, 15]")
+  require(!enableH2PPredictor || (h2pResPromoteThresh >= 2 && h2pResPromoteThresh <= 30),
+    "h2pResPromoteThresh must be in [2, 30]")
+  require(!h2pConfGate || (enableH2PPredictor && !h2pSuppressOnly && h2pConfThresh >= 1),
+    "h2pConfGate requires enableH2PPredictor && !h2pSuppressOnly && h2pConfThresh >= 1")
+  require(!h2pAdaptiveSel || (enableH2PPredictor && !h2pSuppressOnly && h2pUseGlobal && h2pUseLocal && h2pUsePath),
+    "h2pAdaptiveSel requires enableH2PPredictor && !h2pSuppressOnly with Global, Local, and Path enabled")
+  require(!h2pAdaptiveSel || (h2pAdaptiveThresh >= 1 && h2pAdaptiveThresh <= 30),
+    "h2pAdaptiveThresh must be in [1, 30]")
   val lrscCycles: Int = 80 // worst case is 14 mispredicted branches + slop
   val retireWidth = decodeWidth
   val jumpInFrontend: Boolean = false // unused in boom
@@ -254,6 +270,12 @@ trait HasBoomCoreParameters extends freechips.rocketchip.tile.HasCoreParameters
   val h2pSlhqEntries = boomParams.h2pSlhqEntries
   val h2pSuppressTage = enableH2PPredictor && (boomParams.h2pSuppressTage || boomParams.h2pSuppressOnly)
   val h2pSuppressOnly = enableH2PPredictor && boomParams.h2pSuppressOnly
+  val h2pHitPromoteThresh = boomParams.h2pHitPromoteThresh
+  val h2pResPromoteThresh = boomParams.h2pResPromoteThresh
+  val h2pConfGate = enableH2PPredictor && !boomParams.h2pSuppressOnly && boomParams.h2pConfGate
+  val h2pConfThresh = boomParams.h2pConfThresh
+  val h2pAdaptiveSel = enableH2PPredictor && !boomParams.h2pSuppressOnly && boomParams.h2pAdaptiveSel
+  val h2pAdaptiveThresh = boomParams.h2pAdaptiveThresh
   val globalHistoryLength = boomParams.globalHistoryLength
   val localHistoryLength = boomParams.localHistoryLength
   val localHistoryNSets = boomParams.localHistoryNSets

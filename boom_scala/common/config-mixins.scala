@@ -43,7 +43,13 @@ class WithH2PPredictor(
   localLength: Int = 16,
   slhqEntries: Int = 16,
   suppressTage: Boolean = true,
-  suppressOnly: Boolean = false
+  suppressOnly: Boolean = false,
+  hitPromoteThresh: Int = 4,
+  resPromoteThresh: Int = 4,
+  confGate: Boolean = false,
+  confThresh: Int = 8,
+  adaptiveSel: Boolean = false,
+  adaptiveThresh: Int = 4
 ) extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
     case tp: BoomTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(core = tp.tileParams.core.copy(
@@ -59,6 +65,12 @@ class WithH2PPredictor(
       h2pSlhqEntries = slhqEntries,
       h2pSuppressTage = suppressTage,
       h2pSuppressOnly = suppressOnly,
+      h2pHitPromoteThresh = hitPromoteThresh,
+      h2pResPromoteThresh = resPromoteThresh,
+      h2pConfGate = confGate,
+      h2pConfThresh = confThresh,
+      h2pAdaptiveSel = adaptiveSel,
+      h2pAdaptiveThresh = adaptiveThresh,
       bpdMaxMetaLength = tp.tileParams.core.bpdMaxMetaLength max 160
     )))
     case other => other
@@ -79,6 +91,17 @@ class WithH2PAllNoSuppress     extends WithH2PPredictor(useGlobal = true, useLoc
 class WithH2PAllNoSuppressCommit extends WithH2PPredictor(useGlobal = true, useLocal = true, localSpeculative = false, usePath = true, suppressTage = false)
 class WithH2PAll32             extends WithH2PPredictor(entries = 32, useGlobal = true, useLocal = true, localSpeculative = true, usePath = true)
 class WithH2PAll32Commit       extends WithH2PPredictor(entries = 32, useGlobal = true, useLocal = true, localSpeculative = false, usePath = true)
+
+// H2P v2 lightweight independent ablations (0 extra SRAM, based on All 16 & All 32, uncombined)
+// 1) Higher HIT & Resident promotion thresholds (HIT >= 8, Resident h2h_ctr >= 12)
+class WithH2PAllHighThresh     extends WithH2PPredictor(entries = 16, useGlobal = true, useLocal = true, localSpeculative = true, usePath = true, hitPromoteThresh = 8, resPromoteThresh = 12)
+class WithH2PAll32HighThresh   extends WithH2PPredictor(entries = 32, useGlobal = true, useLocal = true, localSpeculative = true, usePath = true, hitPromoteThresh = 8, resPromoteThresh = 12)
+// 2) Resident confidence gating (override & suppress TAGE only when |sum| >= 8)
+class WithH2PAllConfGate       extends WithH2PPredictor(entries = 16, useGlobal = true, useLocal = true, localSpeculative = true, usePath = true, confGate = true, confThresh = 8)
+class WithH2PAll32ConfGate     extends WithH2PPredictor(entries = 32, useGlobal = true, useLocal = true, localSpeculative = true, usePath = true, confGate = true, confThresh = 8)
+// 3) Per-branch adaptive history-source selection ({All, G+L, G+P, L} via 3x6-bit tournament counters)
+class WithH2PAllAdaptive       extends WithH2PPredictor(entries = 16, useGlobal = true, useLocal = true, localSpeculative = true, usePath = true, adaptiveSel = true, adaptiveThresh = 4)
+class WithH2PAll32Adaptive     extends WithH2PPredictor(entries = 32, useGlobal = true, useLocal = true, localSpeculative = true, usePath = true, adaptiveSel = true, adaptiveThresh = 4)
 
 class WithBoomCommitLogPrintf extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {

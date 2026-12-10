@@ -3,7 +3,8 @@
 本文档说明 `wpc_h2ptable` 分支中新增的两套分支预测实验模块：
 
 1. **验证版（`WithH2PMonitor`）**：在不改变任何分支预测行为的前提下，通过复用 `E36–E47`（Chipyard BOOM v3 为 `E50–E61`）性能计数器实时观测高误预测分支（Hard-to-Predict, H2P）的 **Top-8 / Top-16 / Top-32 误预测集中度**、**工作集换出抖动** 以及 **对 TAGE 分配压力/分配失败的占比**。
-2. **H2P Table + 感知机接管 + TAGE 更新屏蔽（`WithH2PPredictor` 及 10 组控制变量预设 Mixin）**：在 Commit 端通过轻量化过滤表（HIT）识别 H2P 分支并晋升到前端 H2P Cache，屏蔽 Resident H2P PC 对 TAGE 的更新与分配，并用硬件友好的 **Hashed Chunked Perceptron**（支持 Global / Local [Commit-only vs SLHQ] / Path 三类历史源独立开关与组合）在 F3 阶段接管预测。
+2. **H2P Table + 感知机接管 + TAGE 更新屏蔽（`WithH2PPredictor` 及多组控制变量预设 Mixin）**：在 Commit 端通过轻量化过滤表（HIT）识别 H2P 分支并晋升到前端 H2P Cache，屏蔽 Resident H2P PC 对 TAGE 的更新与分配，并用硬件友好的 **Hashed Chunked Perceptron**（支持 Global / Local [Commit-only vs SLHQ] / Path 三类历史源独立开关与组合，以及 v2 三项零额外 SRAM 轻量优化）在 F3 阶段接管预测。
+3. **等存储 TAGE 扩容基线（`WithTAGELPlus8KB` / `WithTAGELPlus16KB`）**：将与 `h2p_all`（+7.5 KB）/ `h2p_all32`（+15 KB）相当的 SRAM 预算直接分配给 TAGE，用于公平对比。
 
 默认基线配置（未叠加 `WithH2PMonitor` / `WithH2PPredictor`）与 `wpc_dev` 保持 **100% 行为一致**（包括 `E0–E63` 计数器定义与 120-bit BPD metadata 宽度）。
 
@@ -30,7 +31,7 @@
   - **F1**：H2P Cache CAM 查表 + 拼装局部历史（含 SLHQ 队列及本拍入队 0 周期旁路）+ 发起严格 `h2pIdxSz + 5` 位宽的权重 SRAM 读。
   - **F2**：接收权重 SRAM 输出 + 浅层有符号加法树求和（最多 12 表 + bias）+ 寄存器锁存 `s3_pred` 与 `s3_train`。
   - **F3**：仅做 **1 级 2:1 Mux**（当 `s3_resident` 为真时覆写 `resp_in.f3(slot).taken`），不增加 F3 关键路径延迟。
-  - **Commit 更新（`s0_update → s1_update`）**：两拍 RMW 权重更新 + 同位宽 1 项写旁路寄存器；仅在误预测或置信度低于训练阈值 `|sum| < theta` 时更新权重。
+  - **Commit 更新（`s0_update → s1_update`）**：两拍 RMW 权重更新 + 同位宽 1 项写旁路寄存器；仅在误预测或置信度低于训练阈值 `|sum| < theta` 时更新权重。每个权重表 `SyncReadMem` 的重置扫描、训练写回与世代后台清零已合并为**单写口 `1W2R`（`write,read,read`）**，消除 `3W2R` 多写口带来的 FPGA 寄存器膨胀，便于 Vivado 干净推断 LUTRAM / BRAM。
 - **三类历史源与 SLHQ 推测局部历史机制（含精确性边界说明）**：
   - **Global History (`G`)**：4 张折叠全局历史表，历史长度 `[4, 12, 28, 64]`（复用 BOOM 现有 `f1_ghist`）。
   - **Path History (`P`)**：在 `GlobalHistory` 中可选携带 `32-bit PHR`（每次 taken CFI 左移 2 bit 并异或 CFI PC 签名），随 FTQ 自动保存和精确回滚；4 张折叠路径表，历史长度 `[6, 12, 20, 32]`。
@@ -42,13 +43,24 @@
   - 启用感知机（`!h2pSuppressOnly`）时，仅对**该动态取指包中实际由感知机以 Resident 身份接管预测的那一个槽位**（`s1_u_meta.hit && s1_u_meta.resident`）屏蔽 `TageBranchPredictorBank` 的 provider 更新、mispredict 分配及 `u` 清零，并同步门控 `tage_alloc_attempt`——若同 bank 存在第二个 Resident 分支未被 F1 选中接管，则该分支继续由 TAGE 预测并正常更新 TAGE，保证“接管、训练、屏蔽”范围严格一致。
   - 在 `WithH2PSuppressOnly` 消融模式下，表项进入 H2P Cache 即置 `resident = true`（不实例化感知机 SRAM），屏蔽本 bank 所有 Resident 表项对 TAGE 的写操作。
 
-### 3. 当前初步版本（v1）相对完整 Bullseye 论文的已知简化
+### 3. v2 轻量级改进机制（基于 `All 16` / `All 32`，三项独立不组合，+0 KB SRAM）
+针对 v1 实测暴露的误晋升、低置信度硬覆写及多历史源噪声耦合问题，v2 引入三项极轻量改进，各自独立封装为 16/32 项预设 Mixin（均**不新增任何 SRAM**，且 `bpdMaxMetaLength = 160` 保持不变）：
+1. **更高晋升门槛（`HighThresh`：`hitPromoteThresh = 8, resPromoteThresh = 12`）**：
+   - HIT→Cache 误预测门槛从 `4` 提高到 `8`，Trial→Resident 净胜门槛从 `h2h_ctr >= 4`（净胜 2 次）提高到 `h2h_ctr >= 12`（净胜 6 次），大幅减少偶发噪声分支误晋升及 Resident 抖动。
+   - 硬件开销：**0 SRAM、0 FF、~0 LUT**（仅替换常量比较器）。
+2. **Resident 置信度门控（`ConfGate`：`confGate = true, confThresh = 8`）**：
+   - F2 复用已有绝对值 `s2_abs = |s2_sum|`，仅当 `s2_resident && (|s2_sum| >= 8)` 时才在 F3 覆写 TAGE 并在 Commit 屏蔽 TAGE 更新/分配；低置信度实例自动回退到 TAGE 预测并允许 TAGE 正常训练，同时感知机继续后台学习，且不对未接管的低置信度猜测惩罚 `h2h_ctr` 或锁死 `misp_score`。
+   - 硬件开销：**0 SRAM、0 FF、每 bank ~10 LUT**。
+3. **按分支自适应历史源选择（`AdaptiveSel`：`adaptiveSel = true, adaptiveThresh = 4`）**：
+   - 复用 F2 已读出的 12 张权重表，拆分为 `sumG / sumL / sumP` 三个部分和，并行评估 4 个候选历史子集 `{0: All(G+L+P), 1: G+L, 2: G+P, 3: L}`（对应自适应训练阈值 `theta = 30 / 22 / 22 / 14`）；每个 H2P Cache 项仅增加 3 个 6-bit 有符号相对胜负计数器（`sel_gl / sel_gp / sel_l`，相对 `All` 按 ±1 更新，每 2048 个分支包算术右移衰减且 `-1→0`）和 2-bit `sel_mode`。当某子集净胜 `All` 达 `>= 4` 时自动切换至该子集；训练写使能按表门控（活跃历史源按 `s1_u_do_train` 正常训练，非活跃历史源仅在 `All` 自身误预测时轻度更新以保留阶段切换恢复能力）。
+   - 硬件开销：**0 SRAM、每表项 20 FF**（16 项共 320 FF，32 项共 640 FF），`H2PMeta` 仅增加 6 bit（总计 150 bit `<= 160` bit，FTQ SRAM 零增长）。
+
+### 4. 相对完整 Bullseye 论文的其余已知简化
 在分析实验数据时，应按当前实际硬件行为解释结果：
-- **接管与置信度**：`h2h_ctr >= 4`（净胜 2 次）即晋升为 Resident，Resident 阶段直接覆写 TAGE，未叠加当前预测输出幅值 `|sum|` 的置信度门控。
-- **历史源融合**：启用的 G/L/P 权重统一累加求和，未设置按分支独立选择的 Local / Global 竞争选择器。
-- **HIT 识别条件**：按绝对误预测次数阈值（`misp_cnt >= 4` + 周期衰减）触发晋升，未统计每个 PC 的执行次数与误预测率分母。
+- **v1 默认基线**（`WithH2PAll` 等）保持 `HIT >= 4`、`h2h_ctr >= 4`、无置信度门控与全历史源累加，用于和 v2 三项单项改进形成严格控制变量对照。
+- **HIT 识别条件**：按绝对误预测次数阈值（`misp_cnt >= hitPromoteThresh` + 周期衰减）触发晋升，未统计每个 PC 的执行次数与误预测率分母。
 - **PHR 构造与范围**：当前 PHR 仅混合 taken CFI 的 PC 签名（不含 target 地址），且仅馈入 H2P 感知机，未修改 TAGE 索引。
-- **SLHQ 与 metadata**：SLHQ 为每 bank 16 项，启用 H2P 预测器时 `bpdMaxMetaLength` 自动提升至 `>= 160`（用于随 FTQ 携带 `H2PMeta` 含可选 16-bit 局部历史）。
+- **SLHQ 与 metadata**：SLHQ 为每 bank 16 项，启用 H2P 预测器时 `bpdMaxMetaLength` 自动提升至 `>= 160`（用于随 FTQ 携带 `H2PMeta` 含可选 16-bit 局部历史及 6-bit 自适应元数据）。
 
 ---
 
@@ -76,6 +88,12 @@
 | 15 | `WithH2PAll32Commit` | `h2p_all32_com` | **SLHQ 消融（All32）**：All(32) 改 Commit-only LHT | ✓ | ✓ | ✗ | ✓ | ✓ | 32 | 43 KB (+15.0 KB) |
 | 16 | `WithTAGELPlus8KB` | `tage_plus8k` | **等存储 TAGE 对照（~+7.5 KB）**：扩容 T1/T3/T4/T5 | - | - | - | - | - | - | 35 KB (+7.6 KB, 含 u 位 +8.9 KB) |
 | 17 | `WithTAGELPlus16KB` | `tage_plus16k` | **等存储 TAGE 对照（~+15 KB）**：全表 2× 且 T5 4× | - | - | - | - | - | - | 43 KB (+15.25 KB, 含 u 位 +17.75 KB) |
+| 18 | `WithH2PAllHighThresh` | `h2p_all_hi` | **v2-1 更高晋升门槛（16 项）**：`HIT>=8, Res>=12` | ✓ | ✓ | ✓ | ✓ | ✓ | 16 | 35 KB (+0 KB vs `all`) |
+| 19 | `WithH2PAll32HighThresh` | `h2p_all32_hi` | **v2-1 更高晋升门槛（32 项）**：`HIT>=8, Res>=12` | ✓ | ✓ | ✓ | ✓ | ✓ | 32 | 43 KB (+0 KB vs `all32`) |
+| 20 | `WithH2PAllConfGate` | `h2p_all_conf` | **v2-2 Resident 置信度门控（16 项）**：`\|sum\|>=8` 才覆写与屏蔽 | ✓ | ✓ | ✓ | ✓ | ✓ | 16 | 35 KB (+0 KB vs `all`) |
+| 21 | `WithH2PAll32ConfGate` | `h2p_all32_conf` | **v2-2 Resident 置信度门控（32 项）**：`\|sum\|>=8` 才覆写与屏蔽 | ✓ | ✓ | ✓ | ✓ | ✓ | 32 | 43 KB (+0 KB vs `all32`) |
+| 22 | `WithH2PAllAdaptive` | `h2p_all_adap` | **v2-3 自适应历史源选择（16 项）**：`{All,G+L,G+P,L}` 竞争选择 | ✓ | ✓ | ✓ | ✓ | ✓ | 16 | 35 KB (+0 KB vs `all`, +320 FF) |
+| 23 | `WithH2PAll32Adaptive` | `h2p_all32_adap` | **v2-3 自适应历史源选择（32 项）**：`{All,G+L,G+P,L}` 竞争选择 | ✓ | ✓ | ✓ | ✓ | ✓ | 32 | 43 KB (+0 KB vs `all32`, +640 FF) |
 
 > **等存储 TAGE 扩容表配置明细**（保持 6 张表、`bpdMaxMetaLength = 120` 与基线 `E0–E63` 计数器定义完全不变）：
 > - 基线 `WithTAGELBPD`：`Seq((128,2,7), (128,4,7), (256,8,8), (256,16,8), (128,32,9), (128,64,9))`（TAGE 12.0 KB / 含 u 位 14.0 KB，总 BPD 28 KB）
@@ -90,6 +108,10 @@
 5. **历史源融合增益**：`h2p_g` → `h2p_gp` / `h2p_gl` → `h2p_all`。
 6. **TAGE 屏蔽机制消融**：`h2p_all_nosup` vs `h2p_all`（以及 `base_tagel` vs `h2p_sup_only`），同时观察 `tage_alloc_attempt`、`tage_alloc_fail` 和整体 BR MPKI 变化。
 7. **H2P Cache 容量敏感度**：`h2p_all`（16 项）vs `h2p_all32`（32 项），结合 `h2p_mon` 测得的 Top-16 vs Top-32 集中度曲线互证。
+8. **v2 三项单项轻量优化消融（各自控制变量）**：
+   - 16 项组：`h2p_all` vs `h2p_all_hi` / `h2p_all_conf` / `h2p_all_adap`（同步对照等存储 `tage_plus8k`）
+   - 32 项组：`h2p_all32` vs `h2p_all32_hi` / `h2p_all32_conf` / `h2p_all32_adap`（同步对照等存储 `tage_plus16k`）
+   - 后续可根据这 6 组 FPGA 实测结果筛选正收益项再做组合。
 
 ---
 
@@ -198,19 +220,25 @@ cd /root/project/boom_stop/log_process/read_counter
 
 ## 五、Verilator 验证记录
 
-- **Scala 编译与 RTL 综合（`make verilog`）**：全部配置（Baseline、`WithH2PMonitor`、全部 10 组 `WithH2P*` on `LargeBoomV3Config` 及单 bank `WithH2PAll_MediumBoomV3Config`）均零错误生成 Verilog，且已核验生成的 `H2PBranchPredictorBank.sv` 中所有权重表读/写与写旁路地址均为完整 `h2pIdxSz + 5` 位宽（无高位截断）。
-- **模块级 Verilator 单元测试（`H2PUnitTest` + `H2PRegressionTest`）**：逐拍验证通过：
+- **Scala 编译与 RTL 综合（`make verilog`）**：全部配置（Baseline、`WithH2PMonitor`、全部 v1/Part A/v2 `WithH2P*` 与 `WithTAGELPlus8KB/16KB` on `LargeBoomV3Config`，以及单 bank `WithH2PAll_MediumBoomV3Config` / `WithH2PAllAdaptive_MediumBoomV3Config`）均零错误生成 Verilog；已核验所有 v2 配置的 BPD 总容量严格保持 `35 KB`（16 项）/ `43 KB`（32 项）零额外 SRAM，且权重表已优化为单写口 **`1W2R`（`write,read,read`）**。
+- **模块级 Verilator 单元测试（`H2PUnitTest` + `H2PRegressionTest` + `H2PV2Test`）**：逐拍验证通过：
   - `H2PConcentrationMonitor` 按 bank 分区跟踪、换出计数与 TAGE 分配压力联动；
   - Global 权重表在 H2P Cache 槽位 `0` 与 `4` 间的完全隔离及写旁路命中；
   - 同 bank 双 Resident 分支仅屏蔽实际接管槽位、未接管 Resident 分支继续正常更新 TAGE；
   - SLHQ 同拍入队 0 周期旁路、替换保护、更老包重导向精确回滚以及迟到旧世代 `gen` 入队拒绝；
-  - `misp_score` 252→255 严格饱和无回绕、4-bit `gen` 满 15 触发非阻塞 32 拍后台清零。
-- **全核 Verilator 端到端实测**（通过 `rv64ui-p-beq/jal/jalr`、`rv64uc-p-rvc`、`workload.riscv` 及含 3 路随机噪声分支 + 1 路 11 步局部周期 H2P 分支的 `h2p_bench.riscv`，所有配置退休指令数 `16566` 与校验和 `6596462484250847284` 100% 一致）：
+  - `misp_score` 252→255 严格饱和无回绕、4-bit `gen` 满 15 触发非阻塞 32 拍后台清零；
+  - **v2 专项验证（`H2PV2Test`，33 条断言全部通过）**：`decaySInt6` 负数算术右移与 `-1→0` 精确性；`HighThresh`（第 7 次误预测不晋升 HIT、第 8 次晋升，`h2h_ctr=10` 不晋升 Resident、`12` 晋升）；`ConfGate`（低置信度 `|sum|<8` 不覆写 F3、不屏蔽 TAGE、不误降级且持续训练，待 `|sum|>=8` 后正常覆写并屏蔽）；`AdaptiveSel`（在 G+P 权重被噪声污染 `+32` 时自动从 `All(0)` 切至 `L(3)` 并在 0/1 交替分支上恢复高准确度接管）。
+- **全核 Verilator 端到端实测**（通过 `rv64ui-p-beq/jal/jalr`、`rv64uc-p-rvc` 及含 3 路随机噪声分支 + 1 路 11 步局部周期 H2P 分支的 `h2p_bench.riscv`，所有配置退休指令数 `16566` 与校验和 `6596462484250847284` 100% 一致）：
 
 | 配置 | `h2p_bench` Cycles | IPC | `b2_misp` | `tage_alloc_att` | 关键 `E50–E61` 观测 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | `LargeBoomV3Config` (Baseline) | 15,555 | 1.065 | 746 | 746 | `tage_alloc_t0..t5` 之和 = 746 |
 | `WithH2PMonitor_LargeBoomV3Config` (banked) | **15,555** | **1.065** | **746** | **746** | 与 Baseline 逐周期一致；`top8/16/32_misp = 683 / 735 / 735`，`top16_att = 735` |
+| `WithTAGELPlus8KB_LargeBoomV3Config` | 15,218 | 1.089 (+2.2%) | 713 (-33) | 713 | 35 KB 等存储 TAGE 基线；保持原 `E0–E63` 计数器定义 |
 | `WithH2PLocalCommit_LargeBoomV3Config` | 14,682 | 1.128 (+5.9%) | 669 (-77) | 291 | `suppress_alloc=378`（`291+378=669`），`slhq_hit=0` |
+| `WithH2PAllCommit_LargeBoomV3Config` | 13,872 | 1.194 (+12.1%) | 588 (-158) | 180 | `suppress_alloc=408`（`180+408=588`），`slhq_hit=0` |
 | `WithH2PLocalSpec_LargeBoomV3Config` | 13,288 | 1.247 (+17.1%) | 519 (-227) | 287 | `suppress_alloc=232`（`287+232=519`），`slhq_hit=3979`，`slhq_squash=925` |
-| `WithH2PAll_LargeBoomV3Config` (修复后) | **13,261** | **1.249 (+17.3%)** | **517 (-229)** | 335 | `suppress_alloc=182`（`335+182=517`），`slhq_hit=4031`，`slhq_squash=910` |
+| `WithH2PAll_LargeBoomV3Config` (v1) | 13,261 | 1.249 (+17.3%) | 517 (-229) | 335 | `suppress_alloc=182`（`335+182=517`），`prom_res=7, dem=2`，`slhq_hit=4031` |
+| `WithH2PAllHighThresh_LargeBoomV3Config` (v2) | 13,316 | 1.244 (+16.8%) | 520 (-226) | 512 | `suppress_alloc=8`（`512+8=520`），`prom_res=2, dem=0`，Resident 误预测率 `10.6%→0.96%` |
+| `WithH2PAllAdaptive_LargeBoomV3Config` (v2) | 13,116 | 1.263 (+18.6%) | 502 (-244) | 296 | `suppress_alloc=206`（`296+206=502`），较 v1 再降 15 次误预测 |
+| `WithH2PAllConfGate_LargeBoomV3Config` (v2) | **12,955** | **1.279 (+20.1%)** | **487 (-259)** | 314 | `suppress_alloc=173`（`314+173=487`），`dem=1`，较 v1 再降 30 次误预测 |
